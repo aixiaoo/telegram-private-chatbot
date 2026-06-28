@@ -26,6 +26,17 @@ const CONFIG = {
     THREAD_HEALTH_TTL_MS: 60000
 };
 
+const ADMIN_COMMANDS = new Set([
+    "/close",
+    "/open",
+    "/ban",
+    "/unban",
+    "/trust",
+    "/reset",
+    "/info",
+    "/cleanup"
+]);
+
 // 线程健康检查缓存，减少频繁探测请求
 const threadHealthCache = new Map();
 // 同一实例内的并发保护：避免同一用户短时间内重复创建话题
@@ -364,6 +375,20 @@ function shuffleArray(arr) {
     return array;
 }
 
+function isStartCommand(text) {
+    return /^\/start(?:@\w+)?(?:\s|$)/.test((text || "").trim());
+}
+
+function getCommandName(text) {
+    const command = (text || "").trim().split(/\s+/)[0] || "";
+    const normalized = command.split("@")[0].toLowerCase();
+    return normalized.startsWith("/") ? normalized : "";
+}
+
+function isAdminCommand(text) {
+    return ADMIN_COMMANDS.has(getCommandName(text));
+}
+
 // 速率限制检查
 async function checkRateLimit(userId, env, action = 'message', limit = 20, window = 60) {
     const key = `ratelimit:${action}:${userId}`;
@@ -482,8 +507,17 @@ async function handlePrivateMessage(msg, env, ctx) {
       return;
   }
 
-  // 拦截普通用户发送的指令
-  if (msg.text && msg.text.startsWith("/") && msg.text.trim() !== "/start") {
+  const text = (msg.text || "").trim();
+  const isStart = isStartCommand(text);
+
+  // 拦截普通用户发送的指令，/start 只用于触发验证/状态提示，不转发给管理员
+  if (text.startsWith("/") && !isStart) {
+      if (isAdminCommand(text)) {
+          await tgCall(env, "sendMessage", {
+              chat_id: userId,
+              text: "这个按钮只有我的主人才能按哦～你直接发送消息就好啦。"
+          });
+      }
       return;
   }
 
@@ -493,9 +527,16 @@ async function handlePrivateMessage(msg, env, ctx) {
   const verified = await env.TOPIC_MAP.get(`verified:${userId}`);
 
   if (!verified) {
-    const isStart = msg.text && msg.text.trim() === "/start";
     const pendingMsgId = isStart ? null : msg.message_id;
     await sendVerificationChallenge(userId, env, pendingMsgId);
+    return;
+  }
+
+  if (isStart) {
+    await tgCall(env, "sendMessage", {
+        chat_id: userId,
+        text: "✅ 您已通过验证，可以直接发送消息。"
+    });
     return;
   }
 
@@ -772,7 +813,14 @@ async function handleAdminReply(msg, env, ctx) {
   }
 
   if (text === "/reset") {
+      const currentChallenge = await env.TOPIC_MAP.get(`user_challenge:${userId}`);
       await env.TOPIC_MAP.delete(`verified:${userId}`);
+      await env.TOPIC_MAP.delete(`needs_verify:${userId}`);
+      await env.TOPIC_MAP.delete(`verify_cooldown:${userId}`);
+      await env.TOPIC_MAP.delete(`user_challenge:${userId}`);
+      if (currentChallenge) {
+          await env.TOPIC_MAP.delete(`chal:${currentChallenge}`);
+      }
       await tgCall(env, "sendMessage", { chat_id: env.SUPERGROUP_ID, message_thread_id: threadId, text: "🔄 **验证重置**", parse_mode: "Markdown" });
       return;
   }
@@ -823,7 +871,7 @@ async function sendVerificationChallenge(userId, env, pendingMsgId) {
         Logger.info('verification_cooldown_active', { userId, hasPending: !!pendingMsgId });
         await tgCall(env, "sendMessage", {
             chat_id: userId,
-            text: "⚠️ 验证失败次数过多，请10分钟后再试。"
+            text: "⚠️ 验证暂时冷却中，请10分钟后再试。"
         });
         return;
     }
@@ -848,10 +896,40 @@ async function sendVerificationChallenge(userId, env, pendingMsgId) {
                 }
 
                 if (!pendingIds.includes(pendingMsgId)) {
-                    pendingIds.push(pendingMsgId);
-                    if (pendingIds.length > CONFIG.PENDING_MAX_MESSAGES) {
-                        pendingIds = pendingIds.slice(pendingIds.length - CONFIG.PENDING_MAX_MESSAGES);
+                    if (pendingIds.length >= CONFIG.PENDING_MAX_MESSAGES) {
+                        if (state.pending_overflow_warned) {
+                            await env.TOPIC_MAP.delete(chalKey);
+                            await env.TOPIC_MAP.delete(`user_challenge:${userId}`);
+                            await env.TOPIC_MAP.put(`verify_cooldown:${userId}`, "1", { expirationTtl: CONFIG.VERIFY_FAIL_COOLDOWN_SECONDS });
+                            await tgCall(env, "sendMessage", {
+                                chat_id: userId,
+                                text: "消息太多啦，我先帮你冷静10分钟，稍后再来验证吧。"
+                            });
+                            Logger.warn('verification_pending_overflow_cooldown', {
+                                userId,
+                                verifyId: existingChallenge,
+                                pendingCount: pendingIds.length
+                            });
+                            return;
+                        }
+
+                        state.pending_overflow_warned = true;
+                        state.pending_ids = pendingIds;
+                        delete state.pending;
+                        await env.TOPIC_MAP.put(chalKey, JSON.stringify(state), { expirationTtl: CONFIG.VERIFY_EXPIRE_SECONDS });
+                        await tgCall(env, "sendMessage", {
+                            chat_id: userId,
+                            text: "先完成上面的验证哦～这条消息我不收啦。"
+                        });
+                        Logger.info('verification_pending_overflow_warned', {
+                            userId,
+                            verifyId: existingChallenge,
+                            pendingCount: pendingIds.length
+                        });
+                        return;
                     }
+
+                    pendingIds.push(pendingMsgId);
                     state.pending_ids = pendingIds;
                     delete state.pending;
                     await env.TOPIC_MAP.put(chalKey, JSON.stringify(state), { expirationTtl: CONFIG.VERIFY_EXPIRE_SECONDS });
@@ -885,6 +963,7 @@ async function sendVerificationChallenge(userId, env, pendingMsgId) {
         options: challenge.options,     // 存储完整选项列表
         pending_ids: pendingMsgId ? [pendingMsgId] : [],
         failed_attempts: 0,
+        pending_overflow_warned: false,
         userId: userId                  // 添加用户ID验证
     };
 
