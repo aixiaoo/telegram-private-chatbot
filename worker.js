@@ -1,6 +1,7 @@
-// Cloudflare Worker：Telegram 双向机器人 v1.0
+// Cloudflare Worker：Telegram 双向机器人
 
 const BOT_NAME = "telegram-private-chatbot";
+const APP_VERSION = "__APP_VERSION__";
 
 // --- 配置常量 ---
 const CONFIG = {
@@ -63,6 +64,7 @@ button:disabled{opacity:.65;cursor:wait}
 <body>
 <main class="box">
 <h1>Telegram Private Chatbot</h1>
+<div class="tip">Version ${APP_VERSION}</div>
 <div id="health" class="status">检查状态中...</div>
 <p>部署完成后，在这里输入 Bot Token 设置 Telegram Webhook。Token 只用于本次激活请求，不会写入 KV。</p>
 <label for="token">Bot Token</label>
@@ -522,6 +524,7 @@ function handleHealth(env) {
     return jsonResponse({
         status: missing.length === 0 ? "ok" : "config_incomplete",
         worker: BOT_NAME,
+        version: APP_VERSION,
         time: new Date().toISOString(),
         bindings: {
             TOPIC_MAP: !!env.TOPIC_MAP,

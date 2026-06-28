@@ -5,8 +5,9 @@
   "license": "MIT",
   "type": "module",
   "scripts": {
-    "dev": "wrangler dev",
-    "deploy": "node scripts/ensure-kv.cjs && wrangler deploy -c .wrangler/deploy/wrangler.toml"
+    "build": "node scripts/build-worker.cjs",
+    "dev": "npm run build && wrangler dev .wrangler/build/worker.js",
+    "deploy": "npm run build && node scripts/ensure-kv.cjs && wrangler deploy -c .wrangler/deploy/wrangler.toml"
   },
   "devDependencies": {
     "wrangler": "^4.0.0"

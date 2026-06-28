@@ -14,6 +14,7 @@ const ROOT = path.resolve(__dirname, '..');
 const SOURCE_CONFIG = path.join(ROOT, 'wrangler.toml');
 const DEPLOY_DIR = path.join(ROOT, '.wrangler', 'deploy');
 const DEPLOY_CONFIG = path.join(DEPLOY_DIR, 'wrangler.toml');
+const BUILD_WORKER = path.join(ROOT, '.wrangler', 'build', 'worker.js');
 const BINDING = 'TOPIC_MAP';
 const NAMESPACE_TITLE = 'telegram-private-chatbot';
 
@@ -56,7 +57,11 @@ function stripKvBinding(toml, binding) {
 }
 
 function rewriteMainForGeneratedConfig(toml) {
-  const relativeMain = path.relative(DEPLOY_DIR, path.join(ROOT, 'worker.js')).replace(/\\/g, '/');
+  if (!fs.existsSync(BUILD_WORKER)) {
+    throw new Error('[ensure-kv] missing .wrangler/build/worker.js; run scripts/build-worker.cjs first');
+  }
+
+  const relativeMain = path.relative(DEPLOY_DIR, BUILD_WORKER).replace(/\\/g, '/');
   if (/^\s*main\s*=/m.test(toml)) {
     return toml.replace(/^\s*main\s*=.*$/m, `main = "${relativeMain}"`);
   }
