@@ -13,6 +13,7 @@ const CONFIG = {
     MEDIA_GROUP_EXPIRE_SECONDS: 60,
     MEDIA_GROUP_DELAY_MS: 3000,         // 3秒（从2秒增加）
     PENDING_MAX_MESSAGES: 10,           // 验证期间最多暂存的消息数
+    MESSAGE_MAP_TTL_SECONDS: 604800,     // 消息映射保留 7 天
     ADMIN_CACHE_TTL_SECONDS: 300,       // 管理员权限缓存 5 分钟
     NEEDS_REVERIFY_TTL_SECONDS: 600,    // 标记需重新验证的 TTL（用于并发兜底）
     RATE_LIMIT_MESSAGE: 45,
@@ -550,6 +551,84 @@ async function checkRateLimit(userId, env, action = 'message', limit = 20, windo
     return { allowed: true, remaining: limit - count - 1 };
 }
 
+async function putJSON(env, key, value, options = {}) {
+    await env.TOPIC_MAP.put(key, JSON.stringify(value), options);
+}
+
+async function rememberP2TMessage(env, { userId, privateMessageId, threadId, topicMessageId, isText = false }) {
+    if (!userId || !privateMessageId || !threadId || !topicMessageId) return;
+    const record = {
+        direction: "p2t",
+        userId: Number(userId),
+        privateMessageId: Number(privateMessageId),
+        threadId: Number(threadId),
+        topicMessageId: Number(topicMessageId),
+        isText: !!isText
+    };
+    const ttl = { expirationTtl: CONFIG.MESSAGE_MAP_TTL_SECONDS };
+    await Promise.all([
+        putJSON(env, `msg:p2t:${userId}:${privateMessageId}`, record, ttl),
+        putJSON(env, `msg:topic:${threadId}:${topicMessageId}`, record, ttl)
+    ]);
+}
+
+async function rememberT2PMessage(env, { userId, privateMessageId, threadId, topicMessageId, isText = false }) {
+    if (!userId || !privateMessageId || !threadId || !topicMessageId) return;
+    const record = {
+        direction: "t2p",
+        userId: Number(userId),
+        privateMessageId: Number(privateMessageId),
+        threadId: Number(threadId),
+        topicMessageId: Number(topicMessageId),
+        isText: !!isText
+    };
+    const ttl = { expirationTtl: CONFIG.MESSAGE_MAP_TTL_SECONDS };
+    await Promise.all([
+        putJSON(env, `msg:t2p:${threadId}:${topicMessageId}`, record, ttl),
+        putJSON(env, `msg:private:${userId}:${privateMessageId}`, record, ttl),
+        putJSON(env, `msg:topic:${threadId}:${topicMessageId}`, record, ttl)
+    ]);
+}
+
+async function resolveTopicReplyId(env, userId, msg) {
+    const replyId = msg.reply_to_message?.message_id;
+    if (!replyId) return null;
+
+    const ownMessage = await safeGetJSON(env, `msg:p2t:${userId}:${replyId}`, null);
+    if (ownMessage?.topicMessageId) return ownMessage.topicMessageId;
+
+    const botMessage = await safeGetJSON(env, `msg:private:${userId}:${replyId}`, null);
+    if (botMessage?.topicMessageId) return botMessage.topicMessageId;
+
+    return null;
+}
+
+async function resolvePrivateReplyId(env, threadId, msg) {
+    const replyId = msg.reply_to_message?.message_id;
+    if (!replyId) return null;
+
+    const mapped = await safeGetJSON(env, `msg:topic:${threadId}:${replyId}`, null);
+    return mapped?.privateMessageId || null;
+}
+
+function withReplyTo(body, replyToMessageId) {
+    if (!replyToMessageId) return body;
+    return { ...body, reply_to_message_id: replyToMessageId };
+}
+
+async function sendMessageWithOptionalReply(env, body, replyToMessageId) {
+    const withReply = withReplyTo(body, replyToMessageId);
+    const res = await tgCall(env, "sendMessage", withReply);
+    if (res.ok || !replyToMessageId) return res;
+
+    Logger.warn('send_message_reply_fallback', {
+        chatId: body.chat_id,
+        replyToMessageId,
+        errorDescription: res.description
+    });
+    return await tgCall(env, "sendMessage", body);
+}
+
 export default {
   async fetch(request, env, ctx) {
     const url = new URL(request.url);
@@ -613,6 +692,11 @@ export default {
 
     if (update.callback_query) {
       await handleCallbackQuery(update.callback_query, normalizedEnv, ctx);
+      return new Response("OK");
+    }
+
+    if (update.edited_message) {
+      await handleEditedMessage(update.edited_message, normalizedEnv);
       return new Response("OK");
     }
 
@@ -707,6 +791,56 @@ async function handlePrivateMessage(msg, env, ctx) {
   }
 
   await forwardToTopic(msg, userId, key, env, ctx);
+}
+
+async function handleEditedMessage(msg, env) {
+    if (!msg.text) return;
+
+    if (msg.chat?.type === "private") {
+        const userId = msg.chat.id;
+        const mapped = await safeGetJSON(env, `msg:p2t:${userId}:${msg.message_id}`, null);
+        if (!mapped?.isText || !mapped.topicMessageId) return;
+
+        const res = await tgCall(env, "editMessageText", {
+            chat_id: env.SUPERGROUP_ID,
+            message_id: mapped.topicMessageId,
+            text: msg.text
+        });
+
+        if (!res.ok) {
+            Logger.warn('edit_sync_private_to_topic_failed', {
+                userId,
+                privateMessageId: msg.message_id,
+                topicMessageId: mapped.topicMessageId,
+                errorDescription: res.description
+            });
+        }
+        return;
+    }
+
+    if (msg.chat && String(msg.chat.id) === env.SUPERGROUP_ID && msg.message_thread_id) {
+        const senderId = msg.from?.id;
+        if (!senderId || !(await isAdminUser(env, senderId))) return;
+
+        const mapped = await safeGetJSON(env, `msg:t2p:${msg.message_thread_id}:${msg.message_id}`, null);
+        if (!mapped?.isText || !mapped.privateMessageId || !mapped.userId) return;
+
+        const res = await tgCall(env, "editMessageText", {
+            chat_id: mapped.userId,
+            message_id: mapped.privateMessageId,
+            text: msg.text
+        });
+
+        if (!res.ok) {
+            Logger.warn('edit_sync_topic_to_private_failed', {
+                userId: mapped.userId,
+                threadId: msg.message_thread_id,
+                topicMessageId: msg.message_id,
+                privateMessageId: mapped.privateMessageId,
+                errorDescription: res.description
+            });
+        }
+    }
 }
 
 async function forwardToTopic(msg, userId, key, env, ctx) {
@@ -813,6 +947,110 @@ async function forwardToTopic(msg, userId, key, env, ctx) {
         return;
     }
 
+    if (msg.text) {
+        const replyToMessageId = await resolveTopicReplyId(env, userId, msg);
+        const res = await sendMessageWithOptionalReply(env, {
+            chat_id: env.SUPERGROUP_ID,
+            message_thread_id: rec.thread_id,
+            text: msg.text
+        }, replyToMessageId);
+
+        if (!res.ok) {
+            const desc = normalizeTgDescription(res.description);
+            if (isTopicMissingOrDeleted(desc)) {
+                Logger.warn('text_forward_failed_topic_missing', {
+                    userId,
+                    threadId: rec.thread_id,
+                    errorDescription: res.description
+                });
+                await resetUserVerificationAndRequireReverify(env, {
+                    userId,
+                    userKey: key,
+                    oldThreadId: rec.thread_id,
+                    pendingMsgId: msg.message_id,
+                    reason: "text_forward_failed_topic_missing"
+                });
+                return;
+            }
+
+            if (desc.includes("chat not found")) throw new Error(`群组ID错误: ${env.SUPERGROUP_ID}`);
+            if (desc.includes("not enough rights")) throw new Error("机器人权限不足 (需 Manage Topics)");
+            throw new Error(`文本转发失败: ${res.description}`);
+        }
+
+        if (!res.result?.message_id) {
+            throw new Error("文本转发失败: Telegram 未返回 message_id");
+        }
+
+        const resThreadId = res.result?.message_thread_id;
+        if (resThreadId !== undefined && resThreadId !== null && Number(resThreadId) !== Number(rec.thread_id)) {
+            Logger.warn('text_forward_redirected_to_general', {
+                userId,
+                expectedThreadId: rec.thread_id,
+                actualThreadId: resThreadId
+            });
+
+            if (res.result?.message_id) {
+                try {
+                    await tgCall(env, "deleteMessage", {
+                        chat_id: env.SUPERGROUP_ID,
+                        message_id: res.result.message_id
+                    });
+                } catch (e) {
+                    // 删除失败不影响重发
+                }
+            }
+            await resetUserVerificationAndRequireReverify(env, {
+                userId,
+                userKey: key,
+                oldThreadId: rec.thread_id,
+                pendingMsgId: msg.message_id,
+                reason: "text_forward_redirected_to_general"
+            });
+            return;
+        }
+
+        if (resThreadId === undefined || resThreadId === null) {
+            const probe = await probeForumThread(env, rec.thread_id, { userId, reason: "text_forward_result_missing_thread_id" });
+            if (probe.status !== "ok") {
+                Logger.warn('text_forward_suspected_redirect_or_missing', {
+                    userId,
+                    expectedThreadId: rec.thread_id,
+                    probeStatus: probe.status,
+                    probeDescription: probe.description
+                });
+
+                if (res.result?.message_id) {
+                    try {
+                        await tgCall(env, "deleteMessage", {
+                            chat_id: env.SUPERGROUP_ID,
+                            message_id: res.result.message_id
+                        });
+                    } catch (e) {
+                        // 删除失败不影响重发
+                    }
+                }
+                await resetUserVerificationAndRequireReverify(env, {
+                    userId,
+                    userKey: key,
+                    oldThreadId: rec.thread_id,
+                    pendingMsgId: msg.message_id,
+                    reason: `text_forward_missing_thread_id:${probe.status}`
+                });
+                return;
+            }
+        }
+
+        await rememberP2TMessage(env, {
+            userId,
+            privateMessageId: msg.message_id,
+            threadId: rec.thread_id,
+            topicMessageId: res.result.message_id,
+            isText: true
+        });
+        return;
+    }
+
     const res = await tgCall(env, "forwardMessage", {
         chat_id: env.SUPERGROUP_ID,
         from_chat_id: userId,
@@ -907,11 +1145,31 @@ async function forwardToTopic(msg, userId, key, env, ctx) {
         if (desc.includes("not enough rights")) throw new Error("机器人权限不足 (需 Manage Topics)");
 
         // 如果forwardMessage失败，尝试使用copyMessage作为降级方案
-        await tgCall(env, "copyMessage", {
+        const copyRes = await tgCall(env, "copyMessage", {
             chat_id: env.SUPERGROUP_ID,
             from_chat_id: userId,
             message_id: msg.message_id,
             message_thread_id: rec.thread_id
+        });
+        if (copyRes.ok && copyRes.result?.message_id) {
+            await rememberP2TMessage(env, {
+                userId,
+                privateMessageId: msg.message_id,
+                threadId: rec.thread_id,
+                topicMessageId: copyRes.result.message_id,
+                isText: false
+            });
+        }
+        return;
+    }
+
+    if (res.ok && res.result?.message_id) {
+        await rememberP2TMessage(env, {
+            userId,
+            privateMessageId: msg.message_id,
+            threadId: rec.thread_id,
+            topicMessageId: res.result.message_id,
+            isText: false
         });
     }
 }
@@ -1026,7 +1284,40 @@ async function handleAdminReply(msg, env, ctx) {
     await handleMediaGroup(msg, env, ctx, { direction: "t2p", targetChat: userId, threadId: undefined });
     return;
   }
-  await tgCall(env, "copyMessage", { chat_id: userId, from_chat_id: env.SUPERGROUP_ID, message_id: msg.message_id });
+
+  if (msg.text) {
+      const replyToMessageId = await resolvePrivateReplyId(env, threadId, msg);
+      const res = await sendMessageWithOptionalReply(env, {
+          chat_id: userId,
+          text: msg.text
+      }, replyToMessageId);
+
+      if (res.ok && res.result?.message_id) {
+          await rememberT2PMessage(env, {
+              userId,
+              privateMessageId: res.result.message_id,
+              threadId,
+              topicMessageId: msg.message_id,
+              isText: true
+          });
+      }
+      return;
+  }
+
+  const res = await tgCall(env, "copyMessage", {
+      chat_id: userId,
+      from_chat_id: env.SUPERGROUP_ID,
+      message_id: msg.message_id
+  });
+  if (res.ok && res.result?.message_id) {
+      await rememberT2PMessage(env, {
+          userId,
+          privateMessageId: res.result.message_id,
+          threadId,
+          topicMessageId: msg.message_id,
+          isText: false
+      });
+  }
 }
 
 // ---------------- 验证模块 (纯本地) ----------------
