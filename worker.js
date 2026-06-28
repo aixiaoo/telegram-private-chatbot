@@ -1,5 +1,7 @@
 // Cloudflare Worker：Telegram 双向机器人 v1.0
 
+const BOT_NAME = "telegram-private-chatbot";
+
 // --- 配置常量 ---
 const CONFIG = {
     VERIFY_ID_LENGTH: 12,
@@ -36,6 +38,78 @@ const ADMIN_COMMANDS = new Set([
     "/info",
     "/cleanup"
 ]);
+
+const ACTIVATION_PAGE = `<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Telegram Private Chatbot</title>
+<style>
+body{font-family:Arial,sans-serif;background:#f6f7f9;color:#17202a;margin:0;padding:32px}
+.box{max-width:520px;margin:0 auto;background:#fff;border:1px solid #e5e7eb;border-radius:8px;padding:24px}
+h1{font-size:22px;margin:0 0 8px}
+p{line-height:1.6;color:#4b5563}
+label{display:block;font-weight:600;margin:18px 0 8px}
+input{box-sizing:border-box;width:100%;padding:11px;border:1px solid #cfd6df;border-radius:6px;font-size:14px}
+button{margin-top:14px;padding:11px 16px;border:0;border-radius:6px;background:#0f766e;color:#fff;font-size:14px;cursor:pointer}
+button:disabled{opacity:.65;cursor:wait}
+.status{display:inline-block;margin:8px 0 10px;padding:5px 10px;border-radius:999px;background:#e5e7eb;font-size:13px}
+.ok{background:#dcfce7;color:#166534}.err{background:#fee2e2;color:#991b1b}
+#result{display:none;margin-top:16px;padding:12px;border-radius:6px;background:#f3f4f6;white-space:pre-wrap}
+.tip{font-size:13px;color:#6b7280}
+</style>
+</head>
+<body>
+<main class="box">
+<h1>Telegram Private Chatbot</h1>
+<div id="health" class="status">检查状态中...</div>
+<p>部署完成后，在这里输入 Bot Token 设置 Telegram Webhook。Token 只用于本次激活请求，不会写入 KV。</p>
+<label for="token">Bot Token</label>
+<input id="token" type="password" autocomplete="off" placeholder="123456:ABC-DEF...">
+<button id="activate" type="button">激活 Webhook</button>
+<div id="result"></div>
+<p class="tip">如果 Worker 已配置 WEBHOOK_SECRET，激活时会自动带上 Telegram secret_token。</p>
+</main>
+<script>
+const healthEl=document.getElementById("health");
+const resultEl=document.getElementById("result");
+const button=document.getElementById("activate");
+async function checkHealth(){
+  try{
+    const res=await fetch("/health");
+    const data=await res.json();
+    healthEl.textContent=data.status==="ok"?"运行中":"配置不完整";
+    healthEl.className="status "+(data.status==="ok"?"ok":"err");
+  }catch(e){
+    healthEl.textContent="状态检查失败";
+    healthEl.className="status err";
+  }
+}
+async function activate(){
+  const token=document.getElementById("token").value.trim();
+  resultEl.style.display="block";
+  if(!token){resultEl.className="err";resultEl.textContent="请先输入 Bot Token";return}
+  button.disabled=true;
+  resultEl.className="";
+  resultEl.textContent="正在设置 Webhook...";
+  try{
+    const res=await fetch("/activate",{method:"POST",headers:{"content-type":"application/json"},body:JSON.stringify({token})});
+    const data=await res.json();
+    resultEl.className=data.ok?"ok":"err";
+    resultEl.textContent=data.ok?"Webhook 激活成功。":("激活失败： "+(data.description||res.status));
+  }catch(e){
+    resultEl.className="err";
+    resultEl.textContent="激活失败： "+e.message;
+  }finally{
+    button.disabled=false;
+  }
+}
+button.addEventListener("click",activate);
+checkHealth();
+</script>
+</body>
+</html>`;
 
 // 线程健康检查缓存，减少频繁探测请求
 const threadHealthCache = new Map();
@@ -389,6 +463,76 @@ function isAdminCommand(text) {
     return ADMIN_COMMANDS.has(getCommandName(text));
 }
 
+function jsonResponse(data, init = {}) {
+    return new Response(JSON.stringify(data), {
+        ...init,
+        headers: {
+            "content-type": "application/json; charset=utf-8",
+            ...(init.headers || {})
+        }
+    });
+}
+
+function htmlResponse(html, init = {}) {
+    return new Response(html, {
+        ...init,
+        headers: {
+            "content-type": "text/html; charset=utf-8",
+            ...(init.headers || {})
+        }
+    });
+}
+
+function getPublicWorkerUrl(request) {
+    const url = new URL(request.url);
+    return url.origin;
+}
+
+async function handleActivate(request, env) {
+    let body;
+    try {
+        body = await request.json();
+    } catch (e) {
+        return jsonResponse({ ok: false, description: "Invalid JSON body" }, { status: 400 });
+    }
+
+    const token = (body.token || "").toString().trim();
+    if (!token) {
+        return jsonResponse({ ok: false, description: "Missing Bot Token" }, { status: 400 });
+    }
+
+    const workerUrl = getPublicWorkerUrl(request);
+    const webhookUrl = new URL(`https://api.telegram.org/bot${token}/setWebhook`);
+    webhookUrl.searchParams.set("url", workerUrl);
+    if (env.WEBHOOK_SECRET) {
+        webhookUrl.searchParams.set("secret_token", String(env.WEBHOOK_SECRET));
+    }
+
+    const res = await fetch(webhookUrl.toString());
+    const result = await res.json();
+    return jsonResponse(result, { status: res.ok ? 200 : 502 });
+}
+
+function handleHealth(env) {
+    const missing = [];
+    if (!env.TOPIC_MAP) missing.push("TOPIC_MAP");
+    if (!env.BOT_TOKEN) missing.push("BOT_TOKEN");
+    if (!env.SUPERGROUP_ID) missing.push("SUPERGROUP_ID");
+
+    return jsonResponse({
+        status: missing.length === 0 ? "ok" : "config_incomplete",
+        worker: BOT_NAME,
+        time: new Date().toISOString(),
+        bindings: {
+            TOPIC_MAP: !!env.TOPIC_MAP,
+            BOT_TOKEN: !!env.BOT_TOKEN,
+            SUPERGROUP_ID: !!env.SUPERGROUP_ID,
+            WEBHOOK_SECRET: !!env.WEBHOOK_SECRET
+        },
+        missing
+    });
+}
+
 // 速率限制检查
 async function checkRateLimit(userId, env, action = 'message', limit = 20, window = 60) {
     const key = `ratelimit:${action}:${userId}`;
@@ -405,6 +549,19 @@ async function checkRateLimit(userId, env, action = 'message', limit = 20, windo
 
 export default {
   async fetch(request, env, ctx) {
+    const url = new URL(request.url);
+
+    if (request.method === "GET") {
+        if (url.pathname === "/health") {
+            return handleHealth(env);
+        }
+        return htmlResponse(ACTIVATION_PAGE);
+    }
+
+    if (request.method === "POST" && url.pathname === "/activate") {
+        return await handleActivate(request, env);
+    }
+
     // 环境自检
     if (!env.TOPIC_MAP) return new Response("Error: KV 'TOPIC_MAP' not bound.");
     if (!env.BOT_TOKEN) return new Response("Error: BOT_TOKEN not set.");
@@ -423,6 +580,12 @@ export default {
     }
 
     if (request.method !== "POST") return new Response("OK");
+
+    if (normalizedEnv.WEBHOOK_SECRET &&
+        request.headers.get("X-Telegram-Bot-Api-Secret-Token") !== String(normalizedEnv.WEBHOOK_SECRET)) {
+        Logger.warn('webhook_secret_mismatch', { path: url.pathname });
+        return new Response("Unauthorized", { status: 401 });
+    }
 
     // 验证 Content-Type
     const contentType = request.headers.get("content-type") || "";

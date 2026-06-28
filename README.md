@@ -12,6 +12,7 @@
 - 验证期间暂存用户消息，验证通过后自动补发
 - 支持文本、图片、视频、文件等 Telegram 消息类型
 - 管理员指令
+- 部署状态检查与 Webhook 激活页面
 
 ## 🚀 部署步骤
 
@@ -47,6 +48,7 @@ npm run deploy
    - `BOT_TOKEN`
    - `SUPERGROUP_ID`
    - 可选：`ADMIN_IDS`
+   - 可选：`WEBHOOK_SECRET`
 8. 变量保存后**重新部署**一次，让变量生效。
 
 `wrangler.toml` 里开启了 `keep_vars = true`，后续通过 Wrangler 或 Git 部署时会保留 Dashboard 上设置的环境变量。
@@ -59,6 +61,7 @@ npm run deploy
 | `BOT_TOKEN` | 是 | Telegram Bot Token |
 | `SUPERGROUP_ID` | 是 | 开启 Topics 的管理员群组 ID，必须以 `-100` 开头 |
 | `ADMIN_IDS` | 否 | 管理员 Telegram 用户 ID 白名单，多个 ID 用英文逗号分隔 |
+| `WEBHOOK_SECRET` | 否 | Telegram Webhook Secret，用于校验请求来源 |
 
 KV 绑定名固定为 `TOPIC_MAP`。使用本仓库的 `npm run deploy` 时，脚本会自动查找或创建名为 `telegram-private-chatbot` 的 KV namespace，并生成部署用 Wrangler 配置。
 
@@ -92,9 +95,27 @@ binding = "TOPIC_MAP"
 id = "你的 KV namespace id"
 ```
 
-### 设置 Webhook
+### 激活 Webhook
 
-部署完成后，用浏览器访问：
+推荐方式：部署完成后，直接访问你的 Worker 地址，例如：
+
+```text
+https://example.workers.dev
+```
+
+页面会显示部署状态。输入 Bot Token 后点击激活按钮，即可自动设置 Telegram Webhook。
+
+也可以访问健康检查接口查看部署状态：
+
+```text
+https://example.workers.dev/health
+```
+
+返回 `status: "ok"` 表示核心变量和 KV 绑定已配置完成。
+
+### 手动设置 Webhook
+
+如果你不想使用激活页面，也可以手动访问：
 
 ```text
 https://api.telegram.org/bot<BOT_TOKEN>/setWebhook?url=<WORKER_URL>
@@ -107,6 +128,12 @@ https://api.telegram.org/bot123456:ABC/setWebhook?url=https://example.workers.de
 ```
 
 返回 `{"ok":true,"result":true}` 表示 Webhook 设置成功。
+
+如果配置了 `WEBHOOK_SECRET`，手动设置时需要额外带上：
+
+```text
+https://api.telegram.org/bot<BOT_TOKEN>/setWebhook?url=<WORKER_URL>&secret_token=<WEBHOOK_SECRET>
+```
 
 如需重置 Webhook：
 
