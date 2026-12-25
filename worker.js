@@ -1,7 +1,10 @@
+import { getUser, getUserByThread, saveUser, getChallenge, saveChallenge, deleteChallenge, findMessage, saveMessage, checkRateLimit, acquireLock, releaseLock, cleanupExpiredD1Rows, listTopicUsers, appendMediaGroup, getMediaGroup, deleteMediaGroup, acceptReaction, getReaction } from "./db.js";
+
 // Cloudflare Worker：Telegram 双向机器人
 
 const BOT_NAME = "telegram-private-chatbot";
 const APP_VERSION = "__APP_VERSION__";
+const WEBHOOK_ALLOWED_UPDATES = ["message", "edited_message", "callback_query", "message_reaction"];
 
 // --- 配置常量 ---
 const CONFIG = {
@@ -13,7 +16,8 @@ const CONFIG = {
     MEDIA_GROUP_EXPIRE_SECONDS: 60,
     MEDIA_GROUP_DELAY_MS: 3000,         // 3秒（从2秒增加）
     PENDING_MAX_MESSAGES: 10,           // 验证期间最多暂存的消息数
-    MESSAGE_MAP_TTL_SECONDS: 604800,     // 消息映射保留 7 天
+    REACTION_DEBOUNCE_MS: 200,           // 合并短时间内连续的点赞/取消点赞
+    REACTION_API_TIMEOUT_MS: 3000,
     ADMIN_CACHE_TTL_SECONDS: 300,       // 管理员权限缓存 5 分钟
     NEEDS_REVERIFY_TTL_SECONDS: 600,    // 标记需重新验证的 TTL（用于并发兜底）
     RATE_LIMIT_MESSAGE: 45,
@@ -23,10 +27,9 @@ const CONFIG = {
     MAX_TITLE_LENGTH: 128,
     MAX_NAME_LENGTH: 30,
     API_TIMEOUT_MS: 10000,
-    CLEANUP_BATCH_SIZE: 10,
+    CLEANUP_BATCH_SIZE: 5,
     MAX_CLEANUP_DISPLAY: 20,
     CLEANUP_LOCK_TTL_SECONDS: 1800,     // /cleanup 防并发锁 30 分钟
-    MAX_RETRY_ATTEMPTS: 3,
     THREAD_HEALTH_TTL_MS: 60000
 };
 
@@ -67,12 +70,12 @@ button:disabled{opacity:.65;cursor:wait}
 <h1>Telegram Private Chatbot</h1>
 <div class="tip">Version ${APP_VERSION}</div>
 <div id="health" class="status">检查状态中...</div>
-<p>部署完成后，在这里输入 Bot Token 设置 Telegram Webhook。Token 只用于本次激活请求，不会写入 KV。</p>
+<p>部署完成后，在这里输入 Bot Token 设置 Telegram Webhook。Token 只用于本次激活请求，不会写入数据库。</p>
 <label for="token">Bot Token</label>
 <input id="token" type="password" autocomplete="off" placeholder="123456:ABC-DEF...">
 <button id="activate" type="button">激活 Webhook</button>
 <div id="result"></div>
-<p class="tip">如果 Worker 已配置 WEBHOOK_SECRET，激活时会自动带上 Telegram secret_token。</p>
+<p class="tip">请先配置 WEBHOOK_SECRET，再用当前机器人的 Token 激活。</p>
 </main>
 <script>
 const healthEl=document.getElementById("health");
@@ -116,11 +119,9 @@ checkHealth();
 
 // 线程健康检查缓存，减少频繁探测请求
 const threadHealthCache = new Map();
-// 同一实例内的并发保护：避免同一用户短时间内重复创建话题
-const topicCreateInFlight = new Map();
 // 管理员权限缓存（实例内）
 const adminStatusCache = new Map();
-
+const pendingReactions = new Map();
 // --- 辅助工具函数 ---
 
 // 结构化日志系统
@@ -229,24 +230,6 @@ function generateMathChallenge() {
     };
 }
 
-// 安全的 JSON 获取
-async function safeGetJSON(env, key, defaultValue = null) {
-    try {
-        const data = await env.TOPIC_MAP.get(key, { type: "json" });
-        if (data === null || data === undefined) {
-            return defaultValue;
-        }
-        if (typeof data !== 'object') {
-            Logger.warn('kv_invalid_type', { key, type: typeof data });
-            return defaultValue;
-        }
-        return data;
-    } catch (e) {
-        Logger.error('kv_parse_failed', e, { key });
-        return defaultValue;
-    }
-}
-
 function normalizeTgDescription(description) {
     return (description || "").toString().toLowerCase();
 }
@@ -254,41 +237,50 @@ function normalizeTgDescription(description) {
 function isTopicMissingOrDeleted(description) {
     const desc = normalizeTgDescription(description);
     return desc.includes("thread not found") ||
+           desc.includes("thread_not_found") ||
            desc.includes("topic not found") ||
+           desc.includes("topic_not_found") ||
+           desc.includes("topicidinvalid") ||
+           desc.includes("topic_id_invalid") ||
+           desc.includes("topic id invalid") ||
            desc.includes("message thread not found") ||
+           desc.includes("message_thread_not_found") ||
            desc.includes("topic deleted") ||
+           desc.includes("topic_deleted") ||
            desc.includes("thread deleted") ||
+           desc.includes("thread_deleted") ||
            desc.includes("forum topic not found") ||
+           desc.includes("forum_topic_not_found") ||
            desc.includes("topic closed permanently");
 }
 
-function isTestMessageInvalid(description) {
+function isNoopForumTopicEdit(description) {
     const desc = normalizeTgDescription(description);
-    return desc.includes("message text is empty") ||
-           desc.includes("bad request: message text is empty");
+    return desc.includes("not modified") ||
+           desc.includes("not_modified") ||
+           desc.includes("topic_not_modified") ||
+           desc.includes("nothing to change") ||
+           desc.includes("no parameters to change");
 }
 
-async function getOrCreateUserTopicRec(from, key, env, userId) {
-    const existing = await safeGetJSON(env, key, null);
+async function getOrCreateUserTopicRec(from, env, userId) {
+    const existing = await getUser(env.DB, userId);
     if (existing && existing.thread_id) return existing;
-
-    const inflight = topicCreateInFlight.get(String(userId));
-    if (inflight) return await inflight;
-
-    const p = (async () => {
-        // 并发下二次确认，避免已被其他请求创建却读到旧值
-        const again = await safeGetJSON(env, key, null);
-        if (again && again.thread_id) return again;
-        return await createTopic(from, key, env, userId);
-    })();
-
-    topicCreateInFlight.set(String(userId), p);
+    const lockKey = `topic:${userId}`;
+    let token = await acquireLock(env.DB, lockKey, 30);
+    for (let attempt = 0; !token && attempt < 10; attempt++) {
+        await new Promise(resolve => setTimeout(resolve, 200));
+        const current = await getUser(env.DB, userId);
+        if (current?.thread_id) return current;
+        token = await acquireLock(env.DB, lockKey, 30);
+    }
+    if (!token) throw new Error("Topic creation in progress");
     try {
-        return await p;
+        const again = await getUser(env.DB, userId);
+        if (again && again.thread_id) return again;
+        return await createTopic(from, env, userId);
     } finally {
-        if (topicCreateInFlight.get(String(userId)) === p) {
-            topicCreateInFlight.delete(String(userId));
-        }
+        await releaseLock(env.DB, lockKey, token);
     }
 }
 
@@ -297,86 +289,68 @@ function withMessageThreadId(body, threadId) {
     return { ...body, message_thread_id: threadId };
 }
 
-async function probeForumThread(env, expectedThreadId, { userId, reason, doubleCheckOnMissingThreadId = true } = {}) {
-    const attemptOnce = async () => {
-        const res = await tgCall(env, "sendMessage", {
-            chat_id: env.SUPERGROUP_ID,
-            message_thread_id: expectedThreadId,
-            text: "🔎"
-        });
-
-        const actualThreadId = res.result?.message_thread_id;
-        const probeMessageId = res.result?.message_id;
-
-        // 尽可能清理探测消息（无论落到哪个话题/General）
-        if (res.ok && probeMessageId) {
-            try {
-                await tgCall(env, "deleteMessage", {
-                    chat_id: env.SUPERGROUP_ID,
-                    message_id: probeMessageId
-                });
-            } catch (e) {
-                // 删除失败不影响主流程
-            }
-        }
-
-        if (!res.ok) {
-            if (isTopicMissingOrDeleted(res.description)) {
-                return { status: "missing", description: res.description };
-            }
-            if (isTestMessageInvalid(res.description)) {
-                return { status: "probe_invalid", description: res.description };
-            }
-            return { status: "unknown_error", description: res.description };
-        }
-
-        // 关键：有些情况下 Telegram 会返回 ok 但不带 message_thread_id（常见于 General）
-        if (actualThreadId === undefined || actualThreadId === null) {
-            return { status: "missing_thread_id" };
-        }
-
-        if (Number(actualThreadId) !== Number(expectedThreadId)) {
-            return { status: "redirected", actualThreadId };
-        }
-
-        return { status: "ok" };
+async function probeForumThread(env, expectedThreadId, { userId, reason, mode = "action", topicTitle } = {}) {
+    let method = "sendChatAction";
+    let body = {
+        chat_id: env.SUPERGROUP_ID,
+        message_thread_id: expectedThreadId,
+        action: "typing"
     };
 
-    const first = await attemptOnce();
-    if (first.status !== "missing_thread_id" || !doubleCheckOnMissingThreadId) return first;
+    if (mode === "edit") {
+        const name = String(topicTitle || "").trim().substring(0, CONFIG.MAX_TITLE_LENGTH);
+        if (!name) {
+            Logger.warn('thread_probe_missing_topic_title', { userId, expectedThreadId, reason });
+            return { status: "unknown_error", description: "missing topic title for strict probe" };
+        }
 
-    // 二次探测：避免偶发字段缺失导致误判并触发重建
-    const second = await attemptOnce();
-    if (second.status === "missing_thread_id") {
-        Logger.warn('thread_probe_missing_thread_id', { userId, expectedThreadId, reason });
+        method = "editForumTopic";
+        body = {
+            chat_id: env.SUPERGROUP_ID,
+            message_thread_id: expectedThreadId,
+            name
+        };
     }
-    return second;
+
+    const res = await tgCall(env, method, body);
+
+    if (res.ok) return { status: "ok" };
+
+    if (mode === "edit" && isNoopForumTopicEdit(res.description)) {
+        return { status: "ok" };
+    }
+
+    if (isTopicMissingOrDeleted(res.description)) {
+        return { status: "missing", description: res.description };
+    }
+
+    Logger.warn('thread_probe_failed_unknown', {
+        userId,
+        expectedThreadId,
+        reason,
+        mode,
+        errorDescription: res.description
+    });
+    return { status: "unknown_error", description: res.description };
 }
 
-async function resetUserVerificationAndRequireReverify(env, { userId, userKey, oldThreadId, pendingMsgId, reason }) {
-    // 清理旧映射与验证状态：用户需要重新做人机验证
-    await env.TOPIC_MAP.delete(`verified:${userId}`);
-    await env.TOPIC_MAP.put(`needs_verify:${userId}`, "1", { expirationTtl: CONFIG.NEEDS_REVERIFY_TTL_SECONDS });
-    await env.TOPIC_MAP.delete(`retry:${userId}`);
-
-    if (userKey) {
-        await env.TOPIC_MAP.delete(userKey);
-    }
-
-    if (oldThreadId !== undefined && oldThreadId !== null) {
-        await env.TOPIC_MAP.delete(`thread:${oldThreadId}`);
-        await env.TOPIC_MAP.delete(`thread_ok:${oldThreadId}`);
-        threadHealthCache.delete(oldThreadId);
-    }
-
-    Logger.info('verification_reset_due_to_topic_loss', {
-        userId,
-        oldThreadId,
-        pendingMsgId,
-        reason
-    });
-
+async function resetUserVerificationAndRequireReverify(env, { userId, oldThreadId, pendingMsgId, reason }) {
+    await cleanupDeletedTopicUserState(env, { userId, threadId: oldThreadId, needsVerify: true });
+    Logger.info("verification_reset_due_to_topic_loss", { userId, oldThreadId, pendingMsgId, reason });
     await sendVerificationChallenge(userId, env, pendingMsgId || null);
+}
+
+async function cleanupDeletedTopicUserState(env, { userId, threadId, needsVerify = false }) {
+    await env.DB.batch([
+        env.DB.prepare(`UPDATE users SET thread_id = NULL, title = NULL, closed = 0,
+            trusted = 0, verified_until = NULL, verified_at = NULL, verify_method = NULL, needs_verify_until = ?, verify_cooldown_until = NULL,
+            updated_at = unixepoch() WHERE user_id = ? AND thread_id = ?`)
+            .bind(needsVerify ? Math.floor(Date.now() / 1000) + CONFIG.NEEDS_REVERIFY_TTL_SECONDS : null, Number(userId), threadId),
+        env.DB.prepare(`DELETE FROM verification_challenges WHERE user_id = ?
+            AND EXISTS (SELECT 1 FROM users WHERE user_id = ? AND thread_id IS NULL)`)
+            .bind(Number(userId), Number(userId))
+    ]);
+    threadHealthCache.delete(threadId);
 }
 
 function parseAdminIdAllowlist(env) {
@@ -403,14 +377,6 @@ async function isAdminUser(env, userId) {
         return cached.isAdmin;
     }
 
-    const kvKey = `admin:${userId}`;
-    const kvVal = await env.TOPIC_MAP.get(kvKey);
-    if (kvVal === "1" || kvVal === "0") {
-        const isAdmin = kvVal === "1";
-        adminStatusCache.set(cacheKey, { ts: now, isAdmin });
-        return isAdmin;
-    }
-
     try {
         const res = await tgCall(env, "getChatMember", {
             chat_id: env.SUPERGROUP_ID,
@@ -419,27 +385,12 @@ async function isAdminUser(env, userId) {
 
         const status = res.result?.status;
         const isAdmin = res.ok && (status === "creator" || status === "administrator");
-        await env.TOPIC_MAP.put(kvKey, isAdmin ? "1" : "0", { expirationTtl: CONFIG.ADMIN_CACHE_TTL_SECONDS });
         adminStatusCache.set(cacheKey, { ts: now, isAdmin });
         return isAdmin;
     } catch (e) {
         Logger.warn('admin_check_failed', { userId });
         return false;
     }
-}
-
-// 获取所有 KV keys（处理分页）
-async function getAllKeys(env, prefix) {
-    const allKeys = [];
-    let cursor = undefined;
-
-    do {
-        const result = await env.TOPIC_MAP.list({ prefix, cursor });
-        allKeys.push(...result.keys);
-        cursor = result.list_complete ? undefined : result.cursor;
-    } while (cursor);
-
-    return allKeys;
 }
 
 // Fisher-Yates 洗牌算法
@@ -491,7 +442,14 @@ function getPublicWorkerUrl(request) {
     return url.origin;
 }
 
+function validSecret(env) {
+    return /^[A-Za-z0-9_-]{1,256}$/.test(env.WEBHOOK_SECRET || "");
+}
+
 async function handleActivate(request, env) {
+    if (!validSecret(env) || !env.BOT_TOKEN) {
+        return jsonResponse({ ok: false, description: "请先配置 BOT_TOKEN 和 WEBHOOK_SECRET" }, { status: 503 });
+    }
     let body;
     try {
         body = await request.json();
@@ -504,21 +462,24 @@ async function handleActivate(request, env) {
         return jsonResponse({ ok: false, description: "Missing Bot Token" }, { status: 400 });
     }
 
-    const workerUrl = getPublicWorkerUrl(request);
-    const webhookUrl = new URL(`https://api.telegram.org/bot${token}/setWebhook`);
-    webhookUrl.searchParams.set("url", workerUrl);
-    if (env.WEBHOOK_SECRET) {
-        webhookUrl.searchParams.set("secret_token", String(env.WEBHOOK_SECRET));
+    if (token !== env.BOT_TOKEN) {
+        return jsonResponse({ ok: false, description: "Bot Token 不匹配" }, { status: 403 });
     }
-
-    const res = await fetch(webhookUrl.toString());
+    const res = await fetch(`https://api.telegram.org/bot${env.BOT_TOKEN}/setWebhook`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ url: getPublicWorkerUrl(request), secret_token: env.WEBHOOK_SECRET,
+            allowed_updates: WEBHOOK_ALLOWED_UPDATES })
+    });
     const result = await res.json();
     return jsonResponse(result, { status: res.ok ? 200 : 502 });
 }
 
 function handleHealth(env) {
     const missing = [];
-    if (!env.TOPIC_MAP) missing.push("TOPIC_MAP");
+    const hasD1 = typeof env.DB?.prepare === "function";
+    if (!hasD1) missing.push("DB");
+    if (!validSecret(env)) missing.push("WEBHOOK_SECRET");
     if (!env.BOT_TOKEN) missing.push("BOT_TOKEN");
     if (!env.SUPERGROUP_ID) missing.push("SUPERGROUP_ID");
 
@@ -528,86 +489,56 @@ function handleHealth(env) {
         version: APP_VERSION,
         time: new Date().toISOString(),
         bindings: {
-            TOPIC_MAP: !!env.TOPIC_MAP,
+            DB: hasD1,
             BOT_TOKEN: !!env.BOT_TOKEN,
             SUPERGROUP_ID: !!env.SUPERGROUP_ID,
-            WEBHOOK_SECRET: !!env.WEBHOOK_SECRET
+            WEBHOOK_SECRET: validSecret(env)
         },
         missing
     });
 }
 
-// 速率限制检查
-async function checkRateLimit(userId, env, action = 'message', limit = 20, window = 60) {
-    const key = `ratelimit:${action}:${userId}`;
-    const countStr = await env.TOPIC_MAP.get(key);
-    const count = parseInt(countStr || "0");
-
-    if (count >= limit) {
-        return { allowed: false, remaining: 0 };
-    }
-
-    await env.TOPIC_MAP.put(key, String(count + 1), { expirationTtl: window });
-    return { allowed: true, remaining: limit - count - 1 };
-}
-
-async function putJSON(env, key, value, options = {}) {
-    await env.TOPIC_MAP.put(key, JSON.stringify(value), options);
+async function rememberMessageMapping(env, record) {
+    await saveMessage(env.DB, { ...record, supergroupId: env.SUPERGROUP_ID });
 }
 
 async function rememberP2TMessage(env, { userId, privateMessageId, threadId, topicMessageId, isText = false }) {
     if (!userId || !privateMessageId || !threadId || !topicMessageId) return;
-    const record = {
+    await rememberMessageMapping(env, {
         direction: "p2t",
         userId: Number(userId),
         privateMessageId: Number(privateMessageId),
         threadId: Number(threadId),
         topicMessageId: Number(topicMessageId),
         isText: !!isText
-    };
-    const ttl = { expirationTtl: CONFIG.MESSAGE_MAP_TTL_SECONDS };
-    await Promise.all([
-        putJSON(env, `msg:p2t:${userId}:${privateMessageId}`, record, ttl),
-        putJSON(env, `msg:topic:${threadId}:${topicMessageId}`, record, ttl)
-    ]);
+    });
 }
 
 async function rememberT2PMessage(env, { userId, privateMessageId, threadId, topicMessageId, isText = false }) {
     if (!userId || !privateMessageId || !threadId || !topicMessageId) return;
-    const record = {
+    await rememberMessageMapping(env, {
         direction: "t2p",
         userId: Number(userId),
         privateMessageId: Number(privateMessageId),
         threadId: Number(threadId),
         topicMessageId: Number(topicMessageId),
         isText: !!isText
-    };
-    const ttl = { expirationTtl: CONFIG.MESSAGE_MAP_TTL_SECONDS };
-    await Promise.all([
-        putJSON(env, `msg:t2p:${threadId}:${topicMessageId}`, record, ttl),
-        putJSON(env, `msg:private:${userId}:${privateMessageId}`, record, ttl),
-        putJSON(env, `msg:topic:${threadId}:${topicMessageId}`, record, ttl)
-    ]);
+    });
 }
 
 async function resolveTopicReplyId(env, userId, msg) {
     const replyId = msg.reply_to_message?.message_id;
     if (!replyId) return null;
 
-    const ownMessage = await safeGetJSON(env, `msg:p2t:${userId}:${replyId}`, null);
-    if (ownMessage?.topicMessageId) return ownMessage.topicMessageId;
-
-    const botMessage = await safeGetJSON(env, `msg:private:${userId}:${replyId}`, null);
-    if (botMessage?.topicMessageId) return botMessage.topicMessageId;
-
-    return null;
+    const mapped = await findMessage(env.DB, "private", userId, replyId);
+    return mapped?.topicMessageId || null;
 }
 
 async function resolvePrivateReplyId(env, threadId, msg) {
     const replyId = msg.reply_to_message?.message_id;
     if (!replyId) return null;
 
-    const mapped = await safeGetJSON(env, `msg:topic:${threadId}:${replyId}`, null);
+    const mapped = await findMessage(env.DB, "topic", threadId, replyId);
     return mapped?.privateMessageId || null;
 }
 
@@ -645,9 +576,9 @@ export default {
     }
 
     // 环境自检
-    if (!env.TOPIC_MAP) return new Response("Error: KV 'TOPIC_MAP' not bound.");
-    if (!env.BOT_TOKEN) return new Response("Error: BOT_TOKEN not set.");
-    if (!env.SUPERGROUP_ID) return new Response("Error: SUPERGROUP_ID not set.");
+    if (typeof env.DB?.prepare !== "function") return new Response("Error: D1 database not bound as DB.", { status: 503 });
+    if (!env.BOT_TOKEN) return new Response("Error: BOT_TOKEN not set.", { status: 503 });
+    if (!env.SUPERGROUP_ID) return new Response("Error: SUPERGROUP_ID not set.", { status: 503 });
 
     // 【修复 #7】规范化环境变量，统一为字符串类型
     const normalizedEnv = {
@@ -663,8 +594,8 @@ export default {
 
     if (request.method !== "POST") return new Response("OK");
 
-    if (normalizedEnv.WEBHOOK_SECRET &&
-        request.headers.get("X-Telegram-Bot-Api-Secret-Token") !== String(normalizedEnv.WEBHOOK_SECRET)) {
+    if (!validSecret(normalizedEnv)) return new Response("Webhook not configured", { status: 503 });
+    if (request.headers.get("X-Telegram-Bot-Api-Secret-Token") !== normalizedEnv.WEBHOOK_SECRET) {
         Logger.warn('webhook_secret_mismatch', { path: url.pathname });
         return new Response("Unauthorized", { status: 401 });
     }
@@ -700,10 +631,19 @@ export default {
       return new Response("OK");
     }
 
+    if (update.message_reaction) {
+      try {
+        await handleMessageReaction(update.message_reaction, normalizedEnv, update.update_id);
+        return new Response("OK");
+      } catch (e) {
+        Logger.error("message_reaction_failed", e);
+        return new Response("Reaction sync failed", { status: 503 });
+      }
+    }
+
     const msg = update.message;
     if (!msg) return new Response("OK");
 
-    ctx.waitUntil(flushExpiredMediaGroups(normalizedEnv, Date.now()));
 
     if (msg.chat && msg.chat.type === "private") {
       try {
@@ -739,16 +679,65 @@ export default {
 
     return new Response("OK");
   },
+
+  async scheduled(event, env, ctx) {
+    if (typeof env.DB?.prepare !== "function" || !env.BOT_TOKEN || !env.SUPERGROUP_ID) {
+        Logger.warn('scheduled_cleanup_config_incomplete', {
+            DB: typeof env.DB?.prepare === "function",
+            BOT_TOKEN: !!env.BOT_TOKEN,
+            SUPERGROUP_ID: !!env.SUPERGROUP_ID
+        });
+        return;
+    }
+
+    const normalizedEnv = {
+        ...env,
+        SUPERGROUP_ID: String(env.SUPERGROUP_ID),
+        BOT_TOKEN: String(env.BOT_TOKEN)
+    };
+
+    ctx.waitUntil((async () => {
+        if (new Date(event.scheduledTime).getUTCHours() === 0) {
+            await cleanupExpiredD1Rows(normalizedEnv.DB);
+        }
+        await handleScheduledCleanup(normalizedEnv, event.cron, event.scheduledTime);
+    })());
+  },
 };
 
 // ---------------- 核心业务逻辑 ----------------
 
+function isPromotion(msg, user) {
+    if (user?.verified === "trusted") return false;
+    if (user?.verified && (user.verifiedAt ? Date.now() / 1000 - user.verifiedAt >= 86400 : user.thread_id)) return false;
+    const text = (msg.text || msg.caption || "").normalize("NFKC").toLowerCase()
+        .replace(/[\u200b-\u200f\ufeff]/g, "");
+    const links = (text.match(/https?:\/\/|(?:^|\s)(?:t\.me\/|telegram\.me\/|www\.|@[a-z0-9_]{5,})/g) || []).length
+        + (msg.entities || msg.caption_entities || []).filter(e => e.type === "text_link").length;
+    const pitch = /日赚|稳赚|高返佣|高回报|免费领|兼职刷单|博彩|送彩金|拉群推广|加群领取|guaranteed profit|earn money|free airdrop/;
+    const contact = /加我|私聊我|联系我|点击加入|立即注册|dm me|join now/;
+    return (pitch.test(text) && (links > 0 || contact.test(text))) || (links >= 3 && contact.test(text));
+}
+
+async function rejectPromotion(msg, env) {
+    Logger.info("promotion_blocked", { userId: msg.chat.id, messageId: msg.message_id });
+    await tgCall(env, "sendMessage", { chat_id: msg.chat.id, text: "这条消息疑似推广，未转发。请去掉推广内容后重新发送。" });
+}
+
+function verificationDetails(user) {
+    const method = user.verifyMethod === 1 ? "数学题" : user.verifyMethod === 2 || user.verified === "trusted"
+        ? "管理员信任" : user.verifiedUntil ? "历史记录（方式未知）" : "无记录";
+    const time = user.verifiedAt ? new Date((user.verifiedAt + 28800) * 1000).toISOString().slice(0, 19).replace("T", " ") + "（北京时间）" : "未知";
+    const minutes = Math.ceil((user.verifiedUntil - Date.now() / 1000) / 60);
+    const left = user.verified === "trusted" ? "永久" : !user.verifiedUntil ? "无" : minutes <= 0 ? "已过期"
+        : `${Math.floor(minutes / 1440)} 天 ${Math.floor(minutes / 60) % 24} 小时 ${minutes % 60} 分钟`;
+    return `验证方式：${method}\n验证时间：${time}\n剩余有效期：${left}\n对话状态：${user.closed ? "关闭" : "开启"}`;
+}
+
 async function handlePrivateMessage(msg, env, ctx) {
   const userId = msg.chat.id;
-  const key = `user:${userId}`;
 
-  // 速率限制检查
-  const rateLimit = await checkRateLimit(userId, env, 'message', CONFIG.RATE_LIMIT_MESSAGE, CONFIG.RATE_LIMIT_WINDOW);
+  const rateLimit = await checkRateLimit(env.DB, userId, 'message', CONFIG.RATE_LIMIT_MESSAGE, CONFIG.RATE_LIMIT_WINDOW);
   if (!rateLimit.allowed) {
       await tgCall(env, "sendMessage", {
           chat_id: userId,
@@ -760,7 +749,6 @@ async function handlePrivateMessage(msg, env, ctx) {
   const text = (msg.text || "").trim();
   const isStart = isStartCommand(text);
 
-  // 拦截普通用户发送的指令，/start 只用于触发验证/状态提示，不转发给管理员
   if (text.startsWith("/") && !isStart) {
       if (isAdminCommand(text)) {
           await tgCall(env, "sendMessage", {
@@ -771,12 +759,12 @@ async function handlePrivateMessage(msg, env, ctx) {
       return;
   }
 
-  const isBanned = await env.TOPIC_MAP.get(`banned:${userId}`);
-  if (isBanned) return;
+  const us = await getUser(env.DB, userId);
 
-  const verified = await env.TOPIC_MAP.get(`verified:${userId}`);
+  if (us?.banned) return;
+  if (isPromotion(msg, us)) return rejectPromotion(msg, env);
 
-  if (!verified) {
+  if (!us?.verified) {
     const pendingMsgId = isStart ? null : msg.message_id;
     await sendVerificationChallenge(userId, env, pendingMsgId);
     return;
@@ -790,15 +778,28 @@ async function handlePrivateMessage(msg, env, ctx) {
     return;
   }
 
-  await forwardToTopic(msg, userId, key, env, ctx);
+  await forwardToTopic(msg, userId, env, ctx, us);
 }
 
 async function handleEditedMessage(msg, env) {
+    if (msg.chat?.type === "private" && (msg.text || msg.caption)) {
+        const user = await getUser(env.DB, msg.chat.id);
+        if (user?.banned || user?.closed) return;
+        if (isPromotion(msg, user)) {
+            await env.DB.prepare(`UPDATE verification_challenges SET pending_ids_json = (
+                SELECT json_group_array(value) FROM json_each(pending_ids_json) WHERE value != ?
+            ) WHERE user_id = ? AND expires_at > unixepoch()
+              AND EXISTS (SELECT 1 FROM json_each(pending_ids_json) WHERE value = ?)`)
+                .bind(msg.message_id, msg.chat.id, msg.message_id).run();
+            return rejectPromotion(msg, env);
+        }
+        if (!user?.verified || user.needsVerify) return;
+    }
     if (!msg.text) return;
 
     if (msg.chat?.type === "private") {
         const userId = msg.chat.id;
-        const mapped = await safeGetJSON(env, `msg:p2t:${userId}:${msg.message_id}`, null);
+        const mapped = await findMessage(env.DB, "private", userId, msg.message_id, "p2t");
         if (!mapped?.isText || !mapped.topicMessageId) return;
 
         const res = await tgCall(env, "editMessageText", {
@@ -822,7 +823,7 @@ async function handleEditedMessage(msg, env) {
         const senderId = msg.from?.id;
         if (!senderId || !(await isAdminUser(env, senderId))) return;
 
-        const mapped = await safeGetJSON(env, `msg:t2p:${msg.message_thread_id}:${msg.message_id}`, null);
+        const mapped = await findMessage(env.DB, "topic", msg.message_thread_id, msg.message_id, "t2p");
         if (!mapped?.isText || !mapped.privateMessageId || !mapped.userId) return;
 
         const res = await tgCall(env, "editMessageText", {
@@ -843,99 +844,138 @@ async function handleEditedMessage(msg, env) {
     }
 }
 
-async function forwardToTopic(msg, userId, key, env, ctx) {
-    // 并发兜底：如果已被标记为需要重新验证，直接发起验证并暂停转发/建话题
-    const needsVerify = await env.TOPIC_MAP.get(`needs_verify:${userId}`);
+function normalizeReactionForSet(reactions) {
+    if (!Array.isArray(reactions)) return [];
+    return reactions
+        .filter((reaction) => reaction && (reaction.type === "emoji" || reaction.type === "custom_emoji"))
+        .map((reaction) => {
+            if (reaction.type === "emoji") return { type: "emoji", emoji: reaction.emoji };
+            return { type: "custom_emoji", custom_emoji_id: reaction.custom_emoji_id };
+        })
+        .filter((reaction) => reaction.emoji || reaction.custom_emoji_id)
+        .slice(0, 1);
+}
+
+async function handleMessageReaction(update, env, updateId) {
+    const reactor = update.user;
+    if (!reactor?.id || reactor.is_bot || !Number.isSafeInteger(updateId) ||
+        !update.message_id || !Array.isArray(update.new_reaction)) return;
+    const isPrivate = update.chat?.type === "private";
+    if (isPrivate) {
+        if (reactor.id !== update.chat.id) return;
+    } else {
+        if (String(update.chat?.id) !== env.SUPERGROUP_ID) return;
+        if (!(await isAdminUser(env, reactor.id))) return;
+    }
+
+    const reaction = normalizeReactionForSet(update.new_reaction);
+    if (update.new_reaction?.length && !reaction.length) return;
+    const mapped = await findMessage(env.DB, isPrivate ? "private" : "chat", update.chat.id, update.message_id);
+    if (!mapped || mapped.supergroupId !== env.SUPERGROUP_ID || mapped.banned || mapped.closed || mapped.currentThreadId !== mapped.threadId) return;
+    const chatId = isPrivate ? env.SUPERGROUP_ID : mapped.userId;
+    const messageId = isPrivate ? mapped.topicReactionMessageId : mapped.privateReactionMessageId;
+    const target = `${chatId}:${messageId}`;
+    if (pendingReactions.get(target) >= updateId) return;
+    pendingReactions.set(target, updateId);
+    try {
+        await new Promise(resolve => setTimeout(resolve, CONFIG.REACTION_DEBOUNCE_MS));
+        if (pendingReactions.get(target) !== updateId) return;
+    } finally {
+        if (pendingReactions.get(target) === updateId) pendingReactions.delete(target);
+    }
+
+    const accepted = await acceptReaction(env.DB, chatId, messageId, updateId, reaction);
+    let state = accepted ? { order: updateId, reaction } : await getReaction(env.DB, chatId, messageId);
+    if (!state || state.order !== updateId) return;
+
+    for (let attempt = 0; attempt < 3; attempt++) {
+        const result = await tgCall(env, "setMessageReaction", {
+            chat_id: chatId,
+            message_id: messageId,
+            reaction: state.reaction
+        }, CONFIG.REACTION_API_TIMEOUT_MS);
+        if (!result.ok) {
+            Logger.warn("reaction_sync_failed", { chatId, messageId, description: result.description });
+            if (result.error_code === 429 || result.error_code >= 500 || result.description === "Request timeout") {
+                throw new Error(result.description);
+            }
+            return;
+        }
+        const latest = await getReaction(env.DB, chatId, messageId);
+        if (!latest || latest.order === state.order) return;
+        state = latest;
+    }
+    throw new Error("Reaction state changed while syncing");
+}
+
+async function handleUnsafeTopicDelivery(env, { userId, threadId, pendingMsgId, deliveredMessageId, reason, logName, details = {} }) {
+    Logger.warn(logName, {
+        userId,
+        expectedThreadId: threadId,
+        deliveredMessageId,
+        ...details
+    });
+
+    if (deliveredMessageId) {
+        try {
+            await tgCall(env, "deleteMessage", {
+                chat_id: env.SUPERGROUP_ID,
+                message_id: deliveredMessageId
+            });
+        } catch (e) {
+            Logger.warn('unsafe_topic_delivery_delete_failed', {
+                userId,
+                expectedThreadId: threadId,
+                deliveredMessageId,
+                reason,
+                errorMessage: e.message
+            });
+        }
+    }
+
+    await resetUserVerificationAndRequireReverify(env, {
+        userId,
+        oldThreadId: threadId,
+        pendingMsgId,
+        reason
+    });
+}
+
+async function forwardToTopic(msg, userId, env, ctx, us) {
+    const snapshot = us || await getUser(env.DB, userId);
+    if (snapshot?.banned) return;
+    const needsVerify = !snapshot?.verified || snapshot.needsVerify;
     if (needsVerify) {
         await sendVerificationChallenge(userId, env, msg.message_id || null);
         return;
     }
 
-    // 【修复 #4】使用安全的 JSON 解析
-    let rec = await safeGetJSON(env, key, null);
+    let rec = snapshot;
 
     if (rec && rec.closed) {
         await tgCall(env, "sendMessage", { chat_id: userId, text: "🚫 当前对话已被管理员关闭。" });
         return;
     }
 
-    // 【修复 #5】重试计数器，防止无限循环
-    const retryKey = `retry:${userId}`;
-    let retryCount = parseInt(await env.TOPIC_MAP.get(retryKey) || "0");
-
-    if (retryCount > CONFIG.MAX_RETRY_ATTEMPTS) {
-        await tgCall(env, "sendMessage", {
-            chat_id: userId,
-            text: "❌ 系统繁忙，请稍后再试。"
-        });
-        await env.TOPIC_MAP.delete(retryKey);
-        return;
-    }
-
     if (!rec || !rec.thread_id) {
-        rec = await getOrCreateUserTopicRec(msg.from, key, env, userId);
+        rec = await getOrCreateUserTopicRec(msg.from, env, userId);
         if (!rec || !rec.thread_id) {
             throw new Error("创建话题失败");
         }
     }
 
-    // 补建 thread->user 映射（兼容旧数据）
-    if (rec && rec.thread_id) {
-        const mappedUser = await env.TOPIC_MAP.get(`thread:${rec.thread_id}`);
-        if (!mappedUser) {
-            await env.TOPIC_MAP.put(`thread:${rec.thread_id}`, String(userId));
+    const cached = threadHealthCache.get(rec.thread_id);
+    if (!cached || Date.now() - cached >= CONFIG.THREAD_HEALTH_TTL_MS) {
+        const probe = await probeForumThread(env, rec.thread_id, {
+            userId, reason: "health_check", mode: "edit", topicTitle: rec.title
+        });
+        if (probe.status === "missing") {
+            await resetUserVerificationAndRequireReverify(env, {
+                userId, oldThreadId: rec.thread_id, pendingMsgId: msg.message_id, reason: "health_check:missing"
+            });
+            return;
         }
-    }
-
-    // 【修复1】验证话题是否仍然存在（带缓存，降低探测频率）
-    // 当话题被删除后，KV中的thread_id仍然存在，但实际话题已不可用
-    if (rec && rec.thread_id) {
-        const cacheKey = rec.thread_id;
-        const now = Date.now();
-        const cached = threadHealthCache.get(cacheKey);
-        const withinTTL = cached && (now - cached.ts < CONFIG.THREAD_HEALTH_TTL_MS);
-
-        if (!withinTTL) {
-            // 跨节点缓存：避免由于 Workers 多 PoP 导致每次都做健康探测
-            const kvHealthKey = `thread_ok:${rec.thread_id}`;
-            const kvHealthOk = await env.TOPIC_MAP.get(kvHealthKey);
-            if (kvHealthOk === "1") {
-                threadHealthCache.set(cacheKey, { ts: now, ok: true });
-            } else {
-            const probe = await probeForumThread(env, rec.thread_id, { userId, reason: "health_check" });
-
-            if (probe.status === "redirected" || probe.status === "missing" || probe.status === "missing_thread_id") {
-                    await resetUserVerificationAndRequireReverify(env, {
-                        userId,
-                        userKey: key,
-                        oldThreadId: rec.thread_id,
-                        pendingMsgId: msg.message_id,
-                        reason: `health_check:${probe.status}`
-                    });
-                    return;
-            } else if (probe.status === "probe_invalid") {
-                Logger.warn('topic_health_probe_invalid_message', {
-                    userId,
-                    threadId: rec.thread_id,
-                    errorDescription: probe.description
-                });
-
-                // 仍然设置短 TTL，避免每条消息都探测（并误触发重建）
-                threadHealthCache.set(cacheKey, { ts: now, ok: true });
-                await env.TOPIC_MAP.put(kvHealthKey, "1", { expirationTtl: Math.ceil(CONFIG.THREAD_HEALTH_TTL_MS / 1000) });
-            } else if (probe.status === "unknown_error") {
-                Logger.warn('topic_test_failed_unknown', {
-                    userId,
-                    threadId: rec.thread_id,
-                    errorDescription: probe.description
-                });
-            } else {
-                await env.TOPIC_MAP.delete(retryKey);
-                threadHealthCache.set(cacheKey, { ts: now, ok: true });
-                await env.TOPIC_MAP.put(kvHealthKey, "1", { expirationTtl: Math.ceil(CONFIG.THREAD_HEALTH_TTL_MS / 1000) });
-            }
-            }
-        }
+        if (probe.status === "ok") threadHealthCache.set(rec.thread_id, Date.now());
     }
 
     if (msg.media_group_id) {
@@ -965,7 +1005,6 @@ async function forwardToTopic(msg, userId, key, env, ctx) {
                 });
                 await resetUserVerificationAndRequireReverify(env, {
                     userId,
-                    userKey: key,
                     oldThreadId: rec.thread_id,
                     pendingMsgId: msg.message_id,
                     reason: "text_forward_failed_topic_missing"
@@ -983,62 +1022,29 @@ async function forwardToTopic(msg, userId, key, env, ctx) {
         }
 
         const resThreadId = res.result?.message_thread_id;
-        if (resThreadId !== undefined && resThreadId !== null && Number(resThreadId) !== Number(rec.thread_id)) {
-            Logger.warn('text_forward_redirected_to_general', {
+        if (resThreadId === undefined || resThreadId === null) {
+            await handleUnsafeTopicDelivery(env, {
                 userId,
-                expectedThreadId: rec.thread_id,
-                actualThreadId: resThreadId
-            });
-
-            if (res.result?.message_id) {
-                try {
-                    await tgCall(env, "deleteMessage", {
-                        chat_id: env.SUPERGROUP_ID,
-                        message_id: res.result.message_id
-                    });
-                } catch (e) {
-                    // 删除失败不影响重发
-                }
-            }
-            await resetUserVerificationAndRequireReverify(env, {
-                userId,
-                userKey: key,
-                oldThreadId: rec.thread_id,
+                threadId: rec.thread_id,
                 pendingMsgId: msg.message_id,
-                reason: "text_forward_redirected_to_general"
+                deliveredMessageId: res.result.message_id,
+                reason: "text_forward_missing_thread_id",
+                logName: "text_forward_missing_thread_id"
             });
             return;
         }
 
-        if (resThreadId === undefined || resThreadId === null) {
-            const probe = await probeForumThread(env, rec.thread_id, { userId, reason: "text_forward_result_missing_thread_id" });
-            if (probe.status !== "ok") {
-                Logger.warn('text_forward_suspected_redirect_or_missing', {
-                    userId,
-                    expectedThreadId: rec.thread_id,
-                    probeStatus: probe.status,
-                    probeDescription: probe.description
-                });
-
-                if (res.result?.message_id) {
-                    try {
-                        await tgCall(env, "deleteMessage", {
-                            chat_id: env.SUPERGROUP_ID,
-                            message_id: res.result.message_id
-                        });
-                    } catch (e) {
-                        // 删除失败不影响重发
-                    }
-                }
-                await resetUserVerificationAndRequireReverify(env, {
-                    userId,
-                    userKey: key,
-                    oldThreadId: rec.thread_id,
-                    pendingMsgId: msg.message_id,
-                    reason: `text_forward_missing_thread_id:${probe.status}`
-                });
-                return;
-            }
+        if (Number(resThreadId) !== Number(rec.thread_id)) {
+            await handleUnsafeTopicDelivery(env, {
+                userId,
+                threadId: rec.thread_id,
+                pendingMsgId: msg.message_id,
+                deliveredMessageId: res.result.message_id,
+                reason: "text_forward_redirected_to_general",
+                logName: "text_forward_redirected_to_general",
+                details: { actualThreadId: resThreadId }
+            });
+            return;
         }
 
         await rememberP2TMessage(env, {
@@ -1060,65 +1066,29 @@ async function forwardToTopic(msg, userId, key, env, ctx) {
 
     // 检测 Telegram 静默重定向到 General 的情况
     const resThreadId = res.result?.message_thread_id;
-    if (res.ok && resThreadId !== undefined && resThreadId !== null && Number(resThreadId) !== Number(rec.thread_id)) {
-        Logger.warn('forward_redirected_to_general', {
+    if (res.ok && (resThreadId === undefined || resThreadId === null)) {
+        await handleUnsafeTopicDelivery(env, {
             userId,
-            expectedThreadId: rec.thread_id,
-            actualThreadId: resThreadId
-        });
-
-        // 删除误投到 General 的消息
-        if (res.result?.message_id) {
-            try {
-                await tgCall(env, "deleteMessage", {
-                    chat_id: env.SUPERGROUP_ID,
-                    message_id: res.result.message_id
-                });
-            } catch (e) {
-                // 删除失败不影响重发
-            }
-        }
-        await resetUserVerificationAndRequireReverify(env, {
-            userId,
-            userKey: key,
-            oldThreadId: rec.thread_id,
+            threadId: rec.thread_id,
             pendingMsgId: msg.message_id,
-            reason: "forward_redirected_to_general"
+            deliveredMessageId: res.result?.message_id,
+            reason: "forward_missing_thread_id",
+            logName: "forward_missing_thread_id"
         });
         return;
     }
 
-    // 兜底：部分情况下 Telegram 返回 ok 但不带 message_thread_id（可能已落入 General）
-    if (res.ok && (resThreadId === undefined || resThreadId === null)) {
-        const probe = await probeForumThread(env, rec.thread_id, { userId, reason: "forward_result_missing_thread_id" });
-        if (probe.status !== "ok") {
-            Logger.warn('forward_suspected_redirect_or_missing', {
-                userId,
-                expectedThreadId: rec.thread_id,
-                probeStatus: probe.status,
-                probeDescription: probe.description
-            });
-
-            // 尽量删除误投消息（通常在 General）
-            if (res.result?.message_id) {
-                try {
-                    await tgCall(env, "deleteMessage", {
-                        chat_id: env.SUPERGROUP_ID,
-                        message_id: res.result.message_id
-                    });
-                } catch (e) {
-                    // 删除失败不影响重发
-                }
-            }
-            await resetUserVerificationAndRequireReverify(env, {
-                userId,
-                userKey: key,
-                oldThreadId: rec.thread_id,
-                pendingMsgId: msg.message_id,
-                reason: `forward_missing_thread_id:${probe.status}`
-            });
-            return;
-        }
+    if (res.ok && Number(resThreadId) !== Number(rec.thread_id)) {
+        await handleUnsafeTopicDelivery(env, {
+            userId,
+            threadId: rec.thread_id,
+            pendingMsgId: msg.message_id,
+            deliveredMessageId: res.result?.message_id,
+            reason: "forward_redirected_to_general",
+            logName: "forward_redirected_to_general",
+            details: { actualThreadId: resThreadId }
+        });
+        return;
     }
 
     // 【修复2】增强错误处理，双重保险
@@ -1133,7 +1103,6 @@ async function forwardToTopic(msg, userId, key, env, ctx) {
             });
             await resetUserVerificationAndRequireReverify(env, {
                 userId,
-                userKey: key,
                 oldThreadId: rec.thread_id,
                 pendingMsgId: msg.message_id,
                 reason: "forward_failed_topic_missing"
@@ -1191,90 +1160,59 @@ async function handleAdminReply(msg, env, ctx) {
       return;
   }
 
-  // 优先通过 thread 映射快速反查用户，缺失时再降级全量扫描
-  let userId = null;
-  const mappedUser = await env.TOPIC_MAP.get(`thread:${threadId}`);
-  if (mappedUser) {
-      userId = Number(mappedUser);
-  } else {
-      const allKeys = await getAllKeys(env, "user:");
-      for (const { name } of allKeys) {
-          const rec = await safeGetJSON(env, name, null);
-          if (rec && Number(rec.thread_id) === Number(threadId)) {
-              userId = Number(name.slice(5));
-              break;
-          }
-      }
-  }
-
-  // 如果找不到用户，说明可能是在普通话题，或者数据丢失，直接返回
-  if (!userId) return; 
+  const topicUser = await getUserByThread(env.DB, threadId);
+  if (!topicUser) return;
+  const userId = topicUser.userId;
 
   // --- 指令区域 ---
 
   if (text === "/close") {
-      const key = `user:${userId}`;
-      let rec = await safeGetJSON(env, key, null);
-      if (rec) {
-          rec.closed = true;
-          await env.TOPIC_MAP.put(key, JSON.stringify(rec));
-          await tgCall(env, "closeForumTopic", { chat_id: env.SUPERGROUP_ID, message_thread_id: threadId });
-          await tgCall(env, "sendMessage", { chat_id: env.SUPERGROUP_ID, message_thread_id: threadId, text: "🚫 **对话已强制关闭**", parse_mode: "Markdown" });
-      }
+      await saveUser(env.DB, userId, { closed: 1 });
+      await tgCall(env, "closeForumTopic", { chat_id: env.SUPERGROUP_ID, message_thread_id: threadId });
+      await tgCall(env, "sendMessage", { chat_id: env.SUPERGROUP_ID, message_thread_id: threadId, text: "🚫 **对话已强制关闭**", parse_mode: "Markdown" });
       return;
   }
 
   if (text === "/open") {
-      const key = `user:${userId}`;
-      let rec = await safeGetJSON(env, key, null);
-      if (rec) {
-          rec.closed = false;
-          await env.TOPIC_MAP.put(key, JSON.stringify(rec));
-          await tgCall(env, "reopenForumTopic", { chat_id: env.SUPERGROUP_ID, message_thread_id: threadId });
-          await tgCall(env, "sendMessage", { chat_id: env.SUPERGROUP_ID, message_thread_id: threadId, text: "✅ **对话已恢复**", parse_mode: "Markdown" });
-      }
+      await saveUser(env.DB, userId, { closed: 0 });
+      await tgCall(env, "reopenForumTopic", { chat_id: env.SUPERGROUP_ID, message_thread_id: threadId });
+      await tgCall(env, "sendMessage", { chat_id: env.SUPERGROUP_ID, message_thread_id: threadId, text: "✅ **对话已恢复**", parse_mode: "Markdown" });
       return;
   }
 
   if (text === "/reset") {
-      const currentChallenge = await env.TOPIC_MAP.get(`user_challenge:${userId}`);
-      await env.TOPIC_MAP.delete(`verified:${userId}`);
-      await env.TOPIC_MAP.delete(`needs_verify:${userId}`);
-      await env.TOPIC_MAP.delete(`verify_cooldown:${userId}`);
-      await env.TOPIC_MAP.delete(`user_challenge:${userId}`);
-      if (currentChallenge) {
-          await env.TOPIC_MAP.delete(`chal:${currentChallenge}`);
-      }
+      await env.DB.batch([
+          env.DB.prepare("UPDATE users SET trusted = 0, verified_until = NULL, verified_at = NULL, verify_method = NULL, needs_verify_until = NULL, verify_cooldown_until = NULL WHERE user_id = ?").bind(userId),
+          env.DB.prepare("DELETE FROM verification_challenges WHERE user_id = ?").bind(userId)
+      ]);
       await tgCall(env, "sendMessage", { chat_id: env.SUPERGROUP_ID, message_thread_id: threadId, text: "🔄 **验证重置**", parse_mode: "Markdown" });
       return;
   }
 
   if (text === "/trust") {
-      await env.TOPIC_MAP.put(`verified:${userId}`, "trusted");
-      await env.TOPIC_MAP.delete(`needs_verify:${userId}`);
+      await saveUser(env.DB, userId, { trusted: 1, verified_until: null, needs_verify_until: null, verified_at: Math.floor(Date.now() / 1000), verify_method: 2 });
       await tgCall(env, "sendMessage", { chat_id: env.SUPERGROUP_ID, message_thread_id: threadId, text: "🌟 **已设置永久信任**", parse_mode: "Markdown" });
       return;
   }
 
   if (text === "/ban") {
-      await env.TOPIC_MAP.put(`banned:${userId}`, "1");
+      await saveUser(env.DB, userId, { banned: 1 });
       await tgCall(env, "sendMessage", { chat_id: env.SUPERGROUP_ID, message_thread_id: threadId, text: "🚫 **用户已封禁**", parse_mode: "Markdown" });
       return;
   }
 
   if (text === "/unban") {
-      await env.TOPIC_MAP.delete(`banned:${userId}`);
+      await saveUser(env.DB, userId, { banned: 0 });
       await tgCall(env, "sendMessage", { chat_id: env.SUPERGROUP_ID, message_thread_id: threadId, text: "✅ **用户已解封**", parse_mode: "Markdown" });
       return;
   }
 
   if (text === "/info") {
-      const userKey = `user:${userId}`;
-      const userRec = await safeGetJSON(env, userKey, null);
-      const verifyStatus = await env.TOPIC_MAP.get(`verified:${userId}`);
-      const banStatus = await env.TOPIC_MAP.get(`banned:${userId}`);
+      const userRec = topicUser;
+      const verifyStatus = topicUser.verified;
+      const banStatus = topicUser.banned;
 
-      const info = `👤 **用户信息**\nUID: \`${userId}\`\nTopic ID: \`${threadId}\`\n话题标题: ${userRec?.title || "未知"}\n验证状态: ${verifyStatus ? (verifyStatus === 'trusted' ? '🌟 永久信任' : '✅ 已验证') : '❌ 未验证'}\n封禁状态: ${banStatus ? '🚫 已封禁' : '✅ 正常'}\nLink: [点击私聊](tg://user?id=${userId})`;
+      const info = `👤 **用户信息**\nUID: \`${userId}\`\nTopic ID: \`${threadId}\`\n话题标题: ${userRec?.title || "未知"}\n验证状态: ${verifyStatus ? (verifyStatus === 'trusted' ? '🌟 永久信任' : '✅ 已验证') : '❌ 未验证'}\n封禁状态: ${banStatus ? '🚫 已封禁' : '✅ 正常'}\n${verificationDetails(topicUser)}\nLink: [点击私聊](tg://user?id=${userId})`;
       await tgCall(env, "sendMessage", { chat_id: env.SUPERGROUP_ID, message_thread_id: threadId, text: info, parse_mode: "Markdown" });
       return;
   }
@@ -1323,7 +1261,8 @@ async function handleAdminReply(msg, env, ctx) {
 // ---------------- 验证模块 (纯本地) ----------------
 
 async function sendVerificationChallenge(userId, env, pendingMsgId) {
-    const cooldown = await env.TOPIC_MAP.get(`verify_cooldown:${userId}`);
+    const user = await getUser(env.DB, userId);
+    const cooldown = user?.cooldown;
     if (cooldown) {
         Logger.info('verification_cooldown_active', { userId, hasPending: !!pendingMsgId });
         await tgCall(env, "sendMessage", {
@@ -1334,15 +1273,15 @@ async function sendVerificationChallenge(userId, env, pendingMsgId) {
     }
 
     // 【修复 #1】检查是否已有进行中的验证
-    const existingChallenge = await env.TOPIC_MAP.get(`user_challenge:${userId}`);
+    const existingState = await getChallenge(env.DB, "user", userId);
+    const existingChallenge = existingState?.verifyId;
     if (existingChallenge) {
         // 有正在进行的验证：仅将新消息加入待发送队列，避免重复下发题目/触发验证限速
-        const chalKey = `chal:${existingChallenge}`;
-        const state = await safeGetJSON(env, chalKey, null);
+        const state = existingState;
 
-        // KV 可能存在不一致/过期：自愈清理后重新下发
+        // D1 状态可能存在不一致/过期：自愈清理后重新下发
         if (!state || state.userId !== userId) {
-            await env.TOPIC_MAP.delete(`user_challenge:${userId}`);
+            await deleteChallenge(env.DB, "user", userId);
         } else {
             if (pendingMsgId) {
                 let pendingIds = [];
@@ -1355,9 +1294,8 @@ async function sendVerificationChallenge(userId, env, pendingMsgId) {
                 if (!pendingIds.includes(pendingMsgId)) {
                     if (pendingIds.length >= CONFIG.PENDING_MAX_MESSAGES) {
                         if (state.pending_overflow_warned) {
-                            await env.TOPIC_MAP.delete(chalKey);
-                            await env.TOPIC_MAP.delete(`user_challenge:${userId}`);
-                            await env.TOPIC_MAP.put(`verify_cooldown:${userId}`, "1", { expirationTtl: CONFIG.VERIFY_FAIL_COOLDOWN_SECONDS });
+                            await deleteChallenge(env.DB, "user", userId);
+                            await saveUser(env.DB, userId, { verify_cooldown_until: Math.floor(Date.now() / 1000) + CONFIG.VERIFY_FAIL_COOLDOWN_SECONDS });
                             await tgCall(env, "sendMessage", {
                                 chat_id: userId,
                                 text: "消息太多啦，我先帮你冷静10分钟，稍后再来验证吧。"
@@ -1373,7 +1311,7 @@ async function sendVerificationChallenge(userId, env, pendingMsgId) {
                         state.pending_overflow_warned = true;
                         state.pending_ids = pendingIds;
                         delete state.pending;
-                        await env.TOPIC_MAP.put(chalKey, JSON.stringify(state), { expirationTtl: CONFIG.VERIFY_EXPIRE_SECONDS });
+                        await saveChallenge(env.DB, existingChallenge, state, CONFIG.VERIFY_EXPIRE_SECONDS);
                         await tgCall(env, "sendMessage", {
                             chat_id: userId,
                             text: "先完成上面的验证哦～这条消息我不收啦。"
@@ -1389,7 +1327,7 @@ async function sendVerificationChallenge(userId, env, pendingMsgId) {
                     pendingIds.push(pendingMsgId);
                     state.pending_ids = pendingIds;
                     delete state.pending;
-                    await env.TOPIC_MAP.put(chalKey, JSON.stringify(state), { expirationTtl: CONFIG.VERIFY_EXPIRE_SECONDS });
+                    await saveChallenge(env.DB, existingChallenge, state, CONFIG.VERIFY_EXPIRE_SECONDS);
                 }
             }
             Logger.debug('verification_duplicate_skipped', { userId, verifyId: existingChallenge, hasPending: !!pendingMsgId });
@@ -1398,7 +1336,7 @@ async function sendVerificationChallenge(userId, env, pendingMsgId) {
     }
 
     // 验证请求速率限制：仅在需要创建新挑战时检查
-    const verifyLimit = await checkRateLimit(userId, env, 'verify', CONFIG.RATE_LIMIT_VERIFY, 300);
+    const verifyLimit = await checkRateLimit(env.DB, userId, 'verify', CONFIG.RATE_LIMIT_VERIFY, 300);
     if (!verifyLimit.allowed) {
         await tgCall(env, "sendMessage", {
             chat_id: userId,
@@ -1424,10 +1362,8 @@ async function sendVerificationChallenge(userId, env, pendingMsgId) {
         userId: userId                  // 添加用户ID验证
     };
 
-    await env.TOPIC_MAP.put(`chal:${verifyId}`, JSON.stringify(state), { expirationTtl: CONFIG.VERIFY_EXPIRE_SECONDS });
+    await saveChallenge(env.DB, verifyId, state, CONFIG.VERIFY_EXPIRE_SECONDS);
 
-    // 【修复 #1】标记用户正在验证中
-    await env.TOPIC_MAP.put(`user_challenge:${userId}`, verifyId, { expirationTtl: CONFIG.VERIFY_EXPIRE_SECONDS });
 
     Logger.info('verification_sent', {
         userId,
@@ -1467,26 +1403,14 @@ async function handleCallbackQuery(query, env, ctx) {
         const selectedIndex = parseInt(parts[2]);  // 【修复 #6】用户选择的索引
         const userId = query.from.id;
 
-        const stateStr = await env.TOPIC_MAP.get(`chal:${verifyId}`);
-        if (!stateStr) {
+        const state = await getChallenge(env.DB, "id", verifyId);
+        if (!state) {
             await tgCall(env, "answerCallbackQuery", {
                 callback_query_id: query.id,
                 text: "❌ 验证已过期，请重发消息",
                 show_alert: true
             });
             return;
-        }
-
-        let state;
-        try {
-            state = JSON.parse(stateStr);
-        } catch(e) {
-             await tgCall(env, "answerCallbackQuery", {
-                 callback_query_id: query.id,
-                 text: "❌ 数据错误",
-                 show_alert: true
-             });
-             return;
         }
 
         // 【修复 #1】验证用户ID匹配
@@ -1522,12 +1446,12 @@ async function handleCallbackQuery(query, env, ctx) {
             });
 
             // 30天有效期 - 使用配置常量
-            await env.TOPIC_MAP.put(`verified:${userId}`, "1", { expirationTtl: CONFIG.VERIFIED_EXPIRE_SECONDS });
-            await env.TOPIC_MAP.delete(`needs_verify:${userId}`);
+            const now = Math.floor(Date.now() / 1000);
+            await saveUser(env.DB, userId, { trusted: 0, verified_until: now + CONFIG.VERIFIED_EXPIRE_SECONDS,
+                needs_verify_until: null, verified_at: now, verify_method: 1 });
 
             // 【修复 #1】清理所有相关挑战
-            await env.TOPIC_MAP.delete(`chal:${verifyId}`);
-            await env.TOPIC_MAP.delete(`user_challenge:${userId}`);
+            await deleteChallenge(env.DB, "id", verifyId);
 
             await tgCall(env, "editMessageText", {
                 chat_id: userId,
@@ -1554,8 +1478,8 @@ async function handleCallbackQuery(query, env, ctx) {
                     let forwardedCount = 0;
                     for (const pendingId of pendingIds) {
                         if (!pendingId) continue;
-                        const forwardedKey = `forwarded:${userId}:${pendingId}`;
-                        const alreadyForwarded = await env.TOPIC_MAP.get(forwardedKey);
+                        const alreadyForwarded = await env.DB.prepare("SELECT 1 FROM pending_forwards WHERE user_id = ? AND private_message_id = ? AND expires_at > unixepoch()")
+                            .bind(userId, pendingId).first();
                         if (alreadyForwarded) {
                             Logger.info('message_forward_duplicate_skipped', { userId, messageId: pendingId });
                             continue;
@@ -1567,8 +1491,8 @@ async function handleCallbackQuery(query, env, ctx) {
                             from: query.from,
                         };
 
-                        await forwardToTopic(fakeMsg, userId, `user:${userId}`, env, ctx);
-                        await env.TOPIC_MAP.put(forwardedKey, "1", { expirationTtl: 3600 });
+                        await forwardToTopic(fakeMsg, userId, env, ctx);
+                        await env.DB.prepare("INSERT INTO pending_forwards (user_id, private_message_id, expires_at) VALUES (?, ?, unixepoch() + 3600) ON CONFLICT(user_id, private_message_id) DO NOTHING").bind(userId, pendingId).run();
                         forwardedCount++;
                     }
 
@@ -1600,9 +1524,8 @@ async function handleCallbackQuery(query, env, ctx) {
             });
 
             if (shouldResetChallenge) {
-                await env.TOPIC_MAP.delete(`chal:${verifyId}`);
-                await env.TOPIC_MAP.delete(`user_challenge:${userId}`);
-                await env.TOPIC_MAP.put(`verify_cooldown:${userId}`, "1", { expirationTtl: CONFIG.VERIFY_FAIL_COOLDOWN_SECONDS });
+                await deleteChallenge(env.DB, "id", verifyId);
+                await saveUser(env.DB, userId, { verify_cooldown_until: Math.floor(Date.now() / 1000) + CONFIG.VERIFY_FAIL_COOLDOWN_SECONDS });
 
                 await tgCall(env, "answerCallbackQuery", {
                     callback_query_id: query.id,
@@ -1626,7 +1549,7 @@ async function handleCallbackQuery(query, env, ctx) {
             }
 
             state.failed_attempts = failedAttempts;
-            await env.TOPIC_MAP.put(`chal:${verifyId}`, JSON.stringify(state), { expirationTtl: CONFIG.VERIFY_EXPIRE_SECONDS });
+            await saveChallenge(env.DB, verifyId, state, CONFIG.VERIFY_EXPIRE_SECONDS);
 
             await tgCall(env, "answerCallbackQuery", {
                 callback_query_id: query.id,
@@ -1655,7 +1578,7 @@ async function handleCallbackQuery(query, env, ctx) {
  * 功能说明：
  * 1. 检查所有用户的话题记录
  * 2. 找出话题ID已不存在（被删除）的用户
- * 3. 删除这些用户的KV存储记录和验证状态
+ * 3. 删除这些用户的话题状态记录和验证状态
  * 4. 让他们下次发消息时重新验证并创建新话题
  *
  * 使用场景：
@@ -1666,9 +1589,8 @@ async function handleCallbackQuery(query, env, ctx) {
  * @param {object} env - 环境变量对象
  */
 async function handleCleanupCommand(threadId, env) {
-    const lockKey = "cleanup:lock";
-    const locked = await env.TOPIC_MAP.get(lockKey);
-    if (locked) {
+    const lockAcquired = await acquireCleanupLock(env);
+    if (!lockAcquired) {
         await tgCall(env, "sendMessage", withMessageThreadId({
             chat_id: env.SUPERGROUP_ID,
             text: "⏳ **已有清理任务正在运行，请稍后再试。**",
@@ -1677,202 +1599,240 @@ async function handleCleanupCommand(threadId, env) {
         return;
     }
 
-    await env.TOPIC_MAP.put(lockKey, "1", { expirationTtl: CONFIG.CLEANUP_LOCK_TTL_SECONDS });
-
-    // 发送处理中的消息
-    await tgCall(env, "sendMessage", withMessageThreadId({
-        chat_id: env.SUPERGROUP_ID,
-        text: "🔄 **正在扫描需要清理的用户...**",
-        parse_mode: "Markdown"
-    }, threadId));
-
-    let cleanedCount = 0;
-    let errorCount = 0;
-    const cleanedUsers = [];
-    let scannedCount = 0;
+    let progressMessageId = null;
 
     try {
-        // 逐页扫描，避免一次性拉取全部 keys 导致超时/内存膨胀
-        let cursor = undefined;
-        do {
-            const result = await env.TOPIC_MAP.list({ prefix: "user:", cursor });
-            const names = (result.keys || []).map(k => k.name);
-            scannedCount += names.length;
-
-            // 批量并发处理（限制并发数）
-            for (let i = 0; i < names.length; i += CONFIG.CLEANUP_BATCH_SIZE) {
-                const batch = names.slice(i, i + CONFIG.CLEANUP_BATCH_SIZE);
-
-                const results = await Promise.allSettled(
-                    batch.map(async (name) => {
-                        const rec = await safeGetJSON(env, name, null);
-                    if (!rec || !rec.thread_id) return null;
-
-                    const userId = name.slice(5);
-                    const topicThreadId = rec.thread_id;
-
-                    // 检测话题是否存在：尝试向话题发送测试消息
-                    const probe = await probeForumThread(env, topicThreadId, {
-                        userId,
-                        reason: "cleanup_check",
-                        doubleCheckOnMissingThreadId: false
-                    });
-
-                    // cleanup 要求更保守：仅在明确缺失/重定向时清理，避免误删有效记录
-                    if (probe.status === "redirected" || probe.status === "missing") {
-                            await env.TOPIC_MAP.delete(name);
-                            await env.TOPIC_MAP.delete(`verified:${userId}`);
-                            await env.TOPIC_MAP.delete(`thread:${topicThreadId}`);
-
-                            return {
-                                userId,
-                                threadId: topicThreadId,
-                                title: rec.title || "未知"
-                            };
-                    } else if (probe.status === "probe_invalid") {
-                        Logger.warn('cleanup_probe_invalid_message', {
-                            userId,
-                            threadId: topicThreadId,
-                            errorDescription: probe.description
-                        });
-                    } else if (probe.status === "unknown_error") {
-                        Logger.warn('cleanup_probe_failed_unknown', {
-                            userId,
-                            threadId: topicThreadId,
-                            errorDescription: probe.description
-                        });
-                    } else if (probe.status === "missing_thread_id") {
-                        Logger.warn('cleanup_probe_missing_thread_id', { userId, threadId: topicThreadId });
-                    }
-
-                    return null;
-                })
-            );
-
-            // 处理结果
-            results.forEach(result => {
-                if (result.status === 'fulfilled' && result.value) {
-                    cleanedCount++;
-                    cleanedUsers.push(result.value);
-                    Logger.info('cleanup_user', {
-                        userId: result.value.userId,
-                        threadId: result.value.threadId
-                    });
-                } else if (result.status === 'rejected') {
-                    errorCount++;
-                    Logger.error('cleanup_batch_error', result.reason);
-                }
-            });
-
-                // 防止速率限制
-                if (i + CONFIG.CLEANUP_BATCH_SIZE < names.length) {
-                    await new Promise(r => setTimeout(r, 600));
-                }
-            }
-
-            cursor = result.list_complete ? undefined : result.cursor;
-
-            // 在分页之间让出时间片，降低单次执行压力
-            if (cursor) {
-                await new Promise(r => setTimeout(r, 200));
-            }
-        } while (cursor);
-
-        // 生成并发送清理报告
-        let reportText = `✅ **清理完成**\n\n`;
-        reportText += `📊 **统计信息**\n`;
-        reportText += `- 扫描用户数: ${scannedCount}\n`;
-        reportText += `- 已清理用户数: ${cleanedCount}\n`;
-        reportText += `- 错误数: ${errorCount}\n\n`;
-
-        if (cleanedCount > 0) {
-            reportText += `🗑️ **已清理的用户** (话题已删除):\n`;
-            for (const user of cleanedUsers.slice(0, CONFIG.MAX_CLEANUP_DISPLAY)) {
-                reportText += `- UID: \`${user.userId}\` | 话题: ${user.title}\n`;
-            }
-            if (cleanedUsers.length > CONFIG.MAX_CLEANUP_DISPLAY) {
-                reportText += `\n...(还有 ${cleanedUsers.length - CONFIG.MAX_CLEANUP_DISPLAY} 个用户)\n`;
-            }
-            reportText += `\n💡 这些用户下次发消息时将重新进行人机验证并创建新话题。`;
-        } else {
-            reportText += `✨ 没有发现需要清理的用户记录。`;
-        }
-
-        Logger.info('cleanup_completed', {
-            cleanedCount,
-            errorCount,
-            totalUsers: scannedCount
-        });
-
-        await tgCall(env, "sendMessage", withMessageThreadId({
+        const progress = await tgCall(env, "sendMessage", withMessageThreadId({
             chat_id: env.SUPERGROUP_ID,
-            text: reportText,
+            text: "🔄 **正在扫描需要清理的用户...**",
             parse_mode: "Markdown"
         }, threadId));
+        progressMessageId = progress.ok ? progress.result?.message_id : null;
+
+        await cleanupExpiredD1Rows(env.DB);
+        const summary = await runCleanup(env, { reason: "manual_cleanup" });
+        const reportText = formatCleanupReport(summary);
+
+        Logger.info('cleanup_completed', {
+            cleanedCount: summary.cleanedCount,
+            errorCount: summary.errorCount,
+            totalUsers: summary.scannedCount
+        });
+
+        await editOrSendCleanupMessage(env, { threadId, messageId: progressMessageId, text: reportText });
 
     } catch (e) {
         Logger.error('cleanup_failed', e, { threadId });
-        await tgCall(env, "sendMessage", withMessageThreadId({
-            chat_id: env.SUPERGROUP_ID,
-            text: `❌ **清理过程出错**\n\n错误信息: \`${e.message}\``,
-            parse_mode: "Markdown"
-        }, threadId));
+        await editOrSendCleanupMessage(env, {
+            threadId,
+            messageId: progressMessageId,
+            text: `❌ **清理过程出错**\n\n错误信息: \`${e.message}\``
+        });
     } finally {
-        await env.TOPIC_MAP.delete(lockKey);
+        await releaseCleanupLock(env, lockAcquired);
     }
+}
+
+async function editOrSendCleanupMessage(env, { threadId, messageId, text }) {
+    if (messageId) {
+        const edited = await tgCall(env, "editMessageText", {
+            chat_id: env.SUPERGROUP_ID,
+            message_id: messageId,
+            text,
+            parse_mode: "Markdown"
+        });
+        if (edited.ok) return;
+
+        Logger.warn('cleanup_report_edit_failed', {
+            threadId,
+            messageId,
+            errorDescription: edited.description
+        });
+    }
+
+    await tgCall(env, "sendMessage", withMessageThreadId({
+        chat_id: env.SUPERGROUP_ID,
+        text,
+        parse_mode: "Markdown"
+    }, threadId));
+}
+
+async function handleScheduledCleanup(env, cron, scheduledTime) {
+    const cursor = await env.DB.prepare("SELECT value FROM runtime_locks WHERE key = 'cleanup_cursor'").first();
+    const date = new Date(scheduledTime);
+    if (!cursor && !(date.getUTCDate() === 1 && date.getUTCHours() === 3)) return;
+    const lockAcquired = await acquireCleanupLock(env);
+    if (!lockAcquired) {
+        Logger.warn('scheduled_cleanup_skipped_locked', { cron });
+        return;
+    }
+
+    try {
+        const summary = await runCleanup(env, { reason: "scheduled_cleanup" });
+        Logger.info('scheduled_cleanup_completed', {
+            cron,
+            cleanedCount: summary.cleanedCount,
+            errorCount: summary.errorCount,
+            totalUsers: summary.scannedCount
+        });
+    } catch (e) {
+        Logger.error('scheduled_cleanup_failed', e, { cron });
+    } finally {
+        await releaseCleanupLock(env, lockAcquired);
+    }
+}
+
+async function acquireCleanupLock(env) {
+    return await acquireLock(env.DB, "cleanup", CONFIG.CLEANUP_LOCK_TTL_SECONDS);
+}
+
+async function releaseCleanupLock(env, token) {
+    await releaseLock(env.DB, "cleanup", token);
+}
+
+async function runCleanup(env, { reason } = {}) {
+    let cleanedCount = 0;
+    let errorCount = 0;
+    const cleanedUsers = [];
+    const cleanupErrors = [];
+
+    const saved = await env.DB.prepare("SELECT value FROM runtime_locks WHERE key = 'cleanup_cursor'").first();
+    let cursor = Number(saved?.value || 0);
+    const users = await listTopicUsers(env.DB, cursor);
+    const scannedCount = users.length;
+
+    for (let i = 0; i < users.length; i += CONFIG.CLEANUP_BATCH_SIZE) {
+        const batch = users.slice(i, i + CONFIG.CLEANUP_BATCH_SIZE);
+
+        const results = await Promise.allSettled(
+            batch.map(async (rec) => {
+                if (!rec || !rec.thread_id) return null;
+
+                const userId = rec.userId;
+                const topicThreadId = rec.thread_id;
+
+                const probe = await probeForumThread(env, topicThreadId, {
+                    userId,
+                    reason: reason || "cleanup_check",
+                    mode: "edit",
+                    topicTitle: rec.title
+                });
+
+                if (probe.status === "missing") {
+                    await cleanupDeletedTopicUserState(env, {
+                        userId,
+                        threadId: topicThreadId
+                    });
+
+                    return {
+                        userId,
+                        threadId: topicThreadId,
+                        title: rec.title || "未知"
+                    };
+                } else if (probe.status === "unknown_error") {
+                    Logger.warn('cleanup_probe_failed_unknown', {
+                        userId,
+                        threadId: topicThreadId,
+                        errorDescription: probe.description
+                    });
+                    return {
+                        error: true,
+                        userId,
+                        threadId: topicThreadId,
+                        description: probe.description || "unknown error"
+                    };
+                }
+
+                return null;
+            })
+        );
+
+        results.forEach(result => {
+            if (result.status === 'fulfilled' && result.value?.error) {
+                errorCount++;
+                cleanupErrors.push(result.value);
+            } else if (result.status === 'fulfilled' && result.value) {
+                cleanedCount++;
+                cleanedUsers.push(result.value);
+                Logger.info('cleanup_user', {
+                    userId: result.value.userId,
+                    threadId: result.value.threadId
+                });
+            } else if (result.status === 'rejected') {
+                errorCount++;
+                Logger.error('cleanup_batch_error', result.reason);
+            }
+        });
+
+        if (i + CONFIG.CLEANUP_BATCH_SIZE < users.length) {
+            await new Promise(r => setTimeout(r, 600));
+        }
+    }
+
+    cursor = users.length === 20 ? users.at(-1).userId : 0;
+    if (cursor) {
+        await env.DB.prepare(`INSERT INTO runtime_locks (key, value, expires_at)
+            VALUES ('cleanup_cursor', ?, unixepoch() + 31536000)
+            ON CONFLICT(key) DO UPDATE SET value = excluded.value, expires_at = excluded.expires_at`)
+            .bind(String(cursor)).run();
+    } else {
+        await env.DB.prepare("DELETE FROM runtime_locks WHERE key = 'cleanup_cursor'").run();
+    }
+
+    return { scannedCount, cleanedCount, errorCount, cleanedUsers, cleanupErrors, hasMore: !!cursor };
+}
+
+function formatCleanupReport({ scannedCount, cleanedCount, errorCount, cleanedUsers, cleanupErrors, hasMore }) {
+    let reportText = `✅ **清理完成**\n\n`;
+    reportText += `📊 **统计信息**\n`;
+    reportText += `- 扫描用户数: ${scannedCount}\n`;
+    reportText += `- 已清理用户数: ${cleanedCount}\n`;
+    reportText += `- 错误数: ${errorCount}\n\n`;
+
+    if (cleanedCount > 0) {
+        reportText += `🗑️ **已清理的用户** (话题已删除):\n`;
+        for (const user of cleanedUsers.slice(0, CONFIG.MAX_CLEANUP_DISPLAY)) {
+            reportText += `- UID: \`${user.userId}\` | 话题: ${user.title}\n`;
+        }
+        if (cleanedUsers.length > CONFIG.MAX_CLEANUP_DISPLAY) {
+            reportText += `\n...(还有 ${cleanedUsers.length - CONFIG.MAX_CLEANUP_DISPLAY} 个用户)\n`;
+        }
+        reportText += `\n💡 这些用户下次发消息时将重新进行人机验证并创建新话题。`;
+    } else {
+        reportText += `✨ 没有发现需要清理的用户记录。`;
+    }
+
+    if (cleanupErrors.length > 0) {
+        reportText += `\n\n⚠️ **探测异常**\n`;
+        for (const error of cleanupErrors.slice(0, 5)) {
+            reportText += `- UID: \`${error.userId}\` | ${error.description}\n`;
+        }
+        if (cleanupErrors.length > 5) {
+            reportText += `\n...(还有 ${cleanupErrors.length - 5} 个异常)\n`;
+        }
+    }
+
+    if (hasMore) reportText += "\n\n还有用户待扫描，定时任务将继续处理，也可再次执行 /cleanup。";
+    return reportText;
 }
 
 // ---------------- 其他辅助函数 ----------------
 
-// 为话题建立 thread->user 映射，避免管理员命令时全量 KV 反查
-async function createTopic(from, key, env, userId) {
+// 为话题建立 thread->user 映射，避免管理员命令时全量反查
+async function createTopic(from, env, userId) {
     const title = buildTopicTitle(from);
     if (!env.SUPERGROUP_ID.toString().startsWith("-100")) throw new Error("SUPERGROUP_ID必须以-100开头");
     const res = await tgCall(env, "createForumTopic", { chat_id: env.SUPERGROUP_ID, name: title });
     if (!res.ok) throw new Error(`创建话题失败: ${res.description}`);
     const rec = { thread_id: res.result.message_thread_id, title, closed: false };
-    await env.TOPIC_MAP.put(key, JSON.stringify(rec));
-    if (userId) {
-        await env.TOPIC_MAP.put(`thread:${rec.thread_id}`, String(userId));
-    }
+    await saveUser(env.DB, userId, { thread_id: rec.thread_id, title: rec.title, closed: rec.closed ? 1 : 0 });
     return rec;
 }
 
 // 【修复 #2】更新话题状态 - 修复异步操作未等待
 async function updateThreadStatus(threadId, isClosed, env) {
-    try {
-        const mappedUser = await env.TOPIC_MAP.get(`thread:${threadId}`);
-        if (mappedUser) {
-            const userKey = `user:${mappedUser}`;
-            const rec = await safeGetJSON(env, userKey, null);
-            if (rec && Number(rec.thread_id) === Number(threadId)) {
-                rec.closed = isClosed;
-                await env.TOPIC_MAP.put(userKey, JSON.stringify(rec));
-                Logger.info('thread_status_updated', { threadId, isClosed, updatedCount: 1 });
-                return;
-            }
-
-            // 映射失效：清理后降级全量扫描
-            await env.TOPIC_MAP.delete(`thread:${threadId}`);
-        }
-
-        const allKeys = await getAllKeys(env, "user:");
-        const updates = [];
-
-        for (const { name } of allKeys) {
-            const rec = await safeGetJSON(env, name, null);
-            if (rec && Number(rec.thread_id) === Number(threadId)) {
-                rec.closed = isClosed;
-                updates.push(env.TOPIC_MAP.put(name, JSON.stringify(rec)));
-            }
-        }
-
-        await Promise.all(updates);
-        Logger.info('thread_status_updated', { threadId, isClosed, updatedCount: updates.length });
-    } catch (e) {
-        Logger.error('thread_status_update_failed', e, { threadId, isClosed });
-        throw e;
-    }
+    await env.DB.prepare("UPDATE users SET closed = ?, updated_at = unixepoch() WHERE thread_id = ?")
+        .bind(isClosed ? 1 : 0, threadId).run();
 }
 
 // 改进的话题标题构建（清理特殊字符）
@@ -1969,7 +1929,7 @@ async function tgCall(env, method, body, timeout = CONFIG.API_TIMEOUT_MS) {
 
 async function handleMediaGroup(msg, env, ctx, { direction, targetChat, threadId }) {
     const groupId = msg.media_group_id;
-    const key = `mg:${direction}:${groupId}`;
+    const key = `${direction}:${msg.chat.id}:${groupId}`;
     const item = extractMedia(msg);
     if (!item) {
         await tgCall(env, "copyMessage", withMessageThreadId({
@@ -1979,12 +1939,12 @@ async function handleMediaGroup(msg, env, ctx, { direction, targetChat, threadId
         }, threadId));
         return;
     }
-    let rec = await safeGetJSON(env, key, null);
-    if (!rec) rec = { direction, targetChat, threadId: (threadId === null ? undefined : threadId), items: [], last_ts: Date.now() };
-    rec.items.push({ ...item, msg_id: msg.message_id });
-    rec.last_ts = Date.now();
-    await env.TOPIC_MAP.put(key, JSON.stringify(rec), { expirationTtl: CONFIG.MEDIA_GROUP_EXPIRE_SECONDS });
-    ctx.waitUntil(delaySend(env, key, rec.last_ts));
+    const ts = await appendMediaGroup(env.DB, key, {
+        direction, targetChat, threadId,
+        item: { ...item, msg_id: msg.message_id, userId: direction === "p2t" ? msg.chat.id : targetChat,
+            sourceThreadId: direction === "p2t" ? threadId : msg.message_thread_id }
+    }, CONFIG.MEDIA_GROUP_EXPIRE_SECONDS);
+    ctx.waitUntil(delaySend(env, key, ts));
 }
 
 // 【修复 #15, #19】改进的媒体提取（支持更多类型，不修改原数组）
@@ -2039,43 +1999,21 @@ function extractMedia(msg) {
     return null;
 }
 
-// 【修复 #21】实现媒体组清理
-async function flushExpiredMediaGroups(env, now) {
-    try {
-        const prefix = "mg:";
-        const allKeys = await getAllKeys(env, prefix);
-        let deletedCount = 0;
-
-        for (const { name } of allKeys) {
-            const rec = await safeGetJSON(env, name, null);
-            if (rec && rec.last_ts && (now - rec.last_ts > 300000)) { // 超过 5 分钟
-                await env.TOPIC_MAP.delete(name);
-                deletedCount++;
-            }
-        }
-
-        if (deletedCount > 0) {
-            Logger.info('media_groups_cleaned', { deletedCount });
-        }
-    } catch (e) {
-        Logger.error('media_group_cleanup_failed', e);
-    }
-}
-
 // 【修复 #12, #28】改进媒体组延迟发送
 async function delaySend(env, key, ts) {
     await new Promise(r => setTimeout(r, CONFIG.MEDIA_GROUP_DELAY_MS));
 
-    const rec = await safeGetJSON(env, key, null);
+    const rec = await getMediaGroup(env.DB, key);
 
     if (rec && rec.last_ts === ts) {
         // 验证媒体数组
         if (!rec.items || rec.items.length === 0) {
             Logger.warn('media_group_empty', { key });
-            await env.TOPIC_MAP.delete(key);
+            await deleteMediaGroup(env.DB, key, ts);
             return;
         }
 
+        rec.items.sort((a, b) => a.msg_id - b.msg_id);
         const media = rec.items.map((it, i) => {
             if (!it.type || !it.id) {
                 Logger.warn('media_group_invalid_item', { key, item: it });
@@ -2103,6 +2041,20 @@ async function delaySend(env, key, ts) {
                         mediaCount: media.length
                     });
                 } else {
+                    for (let i = 0; i < result.result.length; i++) {
+                        const item = rec.items[i];
+                        const delivered = result.result[i];
+                        await rememberMessageMapping(env, {
+                            direction: rec.direction,
+                            userId: item.userId,
+                            privateMessageId: rec.direction === "p2t" ? item.msg_id : delivered.message_id,
+                            threadId: item.sourceThreadId,
+                            topicMessageId: rec.direction === "p2t" ? delivered.message_id : item.msg_id,
+                            privateReactionMessageId: rec.direction === "p2t" ? rec.items[0].msg_id : result.result[0].message_id,
+                            topicReactionMessageId: rec.direction === "p2t" ? result.result[0].message_id : rec.items[0].msg_id,
+                            isText: false
+                        });
+                    }
                     Logger.info('media_group_sent', {
                         key,
                         mediaCount: media.length,
@@ -2114,6 +2066,6 @@ async function delaySend(env, key, ts) {
             }
         }
 
-        await env.TOPIC_MAP.delete(key);
+        await deleteMediaGroup(env.DB, key, ts);
     }
 }

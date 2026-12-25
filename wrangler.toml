@@ -4,3 +4,12 @@ compatibility_date = "2026-06-28"
 
 # 保留环境变量
 keep_vars = true
+
+[[d1_databases]]
+binding = "DB"
+database_name = "telegram-private-chatbot"
+migrations_dir = "migrations"
+
+# 每天清理过期数据，每月启动话题扫描并按小时续扫
+[triggers]
+crons = ["0 * * * *"]

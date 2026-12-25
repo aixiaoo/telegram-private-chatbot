@@ -1,0 +1,2 @@
+ALTER TABLE users ADD COLUMN verified_at INTEGER;
+ALTER TABLE users ADD COLUMN verify_method INTEGER;

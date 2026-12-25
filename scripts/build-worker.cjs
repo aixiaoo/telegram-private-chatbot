@@ -29,6 +29,7 @@ function main() {
   const built = source.replaceAll(VERSION_PLACEHOLDER, pkg.version);
   fs.mkdirSync(BUILD_DIR, { recursive: true });
   fs.writeFileSync(BUILD_WORKER, built);
+  fs.copyFileSync(path.join(ROOT, 'db.js'), path.join(BUILD_DIR, 'db.js'));
 
   console.log(`[build-worker] wrote ${path.relative(ROOT, BUILD_WORKER)} (${pkg.version})`);
 }
