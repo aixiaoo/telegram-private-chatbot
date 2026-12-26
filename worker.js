@@ -1212,7 +1212,8 @@ async function handleAdminReply(msg, env, ctx) {
       const verifyStatus = topicUser.verified;
       const banStatus = topicUser.banned;
 
-      const info = `👤 **用户信息**\nUID: \`${userId}\`\nTopic ID: \`${threadId}\`\n话题标题: ${userRec?.title || "未知"}\n验证状态: ${verifyStatus ? (verifyStatus === 'trusted' ? '🌟 永久信任' : '✅ 已验证') : '❌ 未验证'}\n封禁状态: ${banStatus ? '🚫 已封禁' : '✅ 正常'}\n${verificationDetails(topicUser)}\nLink: [点击私聊](${buildUserProfileUrl(userId, userRec?.title)})`;
+      const profileUrl = buildUserProfileUrl(userId, userRec?.title);
+      const info = `👤 **用户信息**\nUID: [${userId}](${profileUrl})\nTopic ID: \`${threadId}\`\n话题标题: ${userRec?.title || "未知"}\n验证状态: ${verifyStatus ? (verifyStatus === 'trusted' ? '🌟 永久信任' : '✅ 已验证') : '❌ 未验证'}\n封禁状态: ${banStatus ? '🚫 已封禁' : '✅ 正常'}\n${verificationDetails(topicUser)}\nLink: [点击私聊](${profileUrl})`;
       await tgCall(env, "sendMessage", { chat_id: env.SUPERGROUP_ID, message_thread_id: threadId, text: info, parse_mode: "Markdown" });
       return;
   }

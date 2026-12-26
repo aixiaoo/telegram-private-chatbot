@@ -231,10 +231,10 @@ test("webhook authentication, promotion filtering and verification metadata", as
     const admin = text => post({ message: { chat: { id: -100123 }, from: { id: 789 }, message_thread_id: 10, text } });
     await admin("/info");
     assert.match(calls.at(-1).text, /数学题.*北京时间.*剩余有效期/s);
-    assert.match(calls.at(-1).text, /tg:\/\/user\?id=42/);
+    assert.match(calls.at(-1).text, /UID: \[42\]\(tg:\/\/user\?id=42\)/);
     await saveUser(db, 42, { title: "测试 @foo_bar" });
     await admin("/info");
-    assert.match(calls.at(-1).text, /https:\/\/t\.me\/foo_bar/);
+    assert.match(calls.at(-1).text, /UID: \[42\]\(https:\/\/t\.me\/foo_bar\)/);
     await admin("/trust");
     await admin("/info");
     assert.match(calls.at(-1).text, /管理员信任.*永久/s);
